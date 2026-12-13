@@ -42,6 +42,7 @@ alive.
 | **GPU-aware** | Picks the card with the most free memory unless you name one. |
 | **Survives disconnect** | `setsid nohup` + PID/PGID metadata + a log tree. |
 | **Ask-first Python env** | Lists conda environments or offers Miniconda; never defaults to `base` or `myenv`. |
+| **Dataset fallback** | If the server has no outbound network, download locally and upload to `data/` in the background. |
 | **Safe by default** | Dry-run, project marker, exact-mirror warning, and `--adopt` for existing folders. |
 | **Tiny** | One required script, stdlib only, no third-party packages. |
 
@@ -151,6 +152,17 @@ the JSON metadata. No hidden state.
 
 `outputs/`, `checkpoints/`, `runs/`, `eval/` are project-defined. The skill
 does not create or assume them.
+
+## Datasets
+
+`data/` is remote-only. Prefer a background download on the server.
+
+If the server has no outbound network or the mirrors are broken, download
+locally into `.rgpu/cache/<name>/` and upload to
+`<remote_root>/<project>/data/<name>/` with `rsync`, `scp`, or tar over SSH.
+Run both steps in the background, report the PID and log path, and do not hold
+the session watching the transfer. `SKILL.md` has the commands and the checksum
+check.
 
 ## Python environment
 

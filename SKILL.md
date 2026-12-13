@@ -60,6 +60,9 @@ stops the process group; use `--force` only when you are sure.
 9. **Never assume a Python environment.** If the user did not name one, list
    the conda environments (or ask about installing Miniconda) and let the user
    choose. Do not default to `base` or `myenv`.
+10. **If the server cannot download, fetch locally and upload to `data/`.**
+    Do not keep retrying blocked mirrors. Run the download and upload in the
+    background; do not hold the session watching it.
 
 ## Paths
 
@@ -556,28 +559,110 @@ Do not pull datasets or checkpoints unless the user asks.
 
 ## 9. Datasets
 
-`data/` is remote-only. Download on the server, for example:
-
-```bash
-ssh <alias> 'cd <remote_root>/<project>/source && \
-  mkdir -p ../logs/data-<name> && \
-  nohup bash -c "export HF_HOME=\$PWD/../data/.hf && \
-  hf download <repo> --local-dir ../data/<name>" \
-  > ../logs/data-<name>/download.log 2>&1 & \
-  pid=$!; \
-  printf "{\"job\":\"data-<name>\",\"pid\":%s,\"log\":\"logs/data-<name>/download.log\"}\n" \
-    "$pid" > ../.rgpu/jobs/data-<name>.json'
-```
-
-This download recipe is a minimal, unmanaged example: it writes only `job`,
-`pid` and `log`. Add `pgid`, `process_group` and `script` (and start it with
-`setsid`) if you want `job_status.sh --stop` to manage it.
-
-Check disk first:
+`data/` is remote-only. Check disk first:
 
 ```bash
 ssh <alias> "df -h <remote_root>; df -i <remote_root>"
 ```
+
+### Download on the server (preferred)
+
+Use a background job; do not hold the SSH session open:
+
+```bash
+ssh <alias> 'cd <remote_root>/<project>/source && \
+  mkdir -p ../logs/data-<name> && \
+  setsid nohup bash -c "export HF_HOME=\$PWD/../data/.hf && \
+  hf download <repo> --local-dir ../data/<name>" \
+  > ../logs/data-<name>/download.log 2>&1 < /dev/null & \
+  pid=$!; \
+  pgid=$(ps -o pgid= -p "$pid" | tr -d " "); \
+  printf "{\"job\":\"data-<name>\",\"pid\":%s,\"pgid\":%s,\"process_group\":true,\"script\":\"\",\"log\":\"logs/data-<name>/download.log\"}\n" \
+    "$pid" "${pgid:-$pid}" > ../.rgpu/jobs/data-<name>.json'
+```
+
+`script` is empty for an inline command; `job_status.sh --stop` will require
+`--force`. Add the other metadata fields if you want full management. If
+`setsid` is missing, use `nohup` and set `process_group` to `false`.
+
+Do not poll this job either; report the job name and log path, then return.
+
+If the first source fails with DNS, timeout, 403, or a broken mirror, try at
+most one alternative source. Do not keep retrying the same host.
+
+### If the server cannot download
+
+Some servers have no outbound network or broken mirrors. Fall back to
+downloading on the local machine and uploading to `data/`.
+
+Ask the user first if the dataset is large, licensed, or may not fit on the
+local disk. Then run the whole fetch-and-upload in the background; do not hold
+the AI session open to watch it.
+
+1. Download into a local cache outside `source/`. `.rgpu/` is already excluded
+   from sync, so `.rgpu/cache/` is safe:
+
+   ```bash
+   mkdir -p .rgpu/cache/<name>
+   nohup bash -c '
+     set -euo pipefail
+     cd .rgpu/cache/<name>
+     <download command>
+   ' > .rgpu/cache/<name>.log 2>&1 &
+   echo $!
+   ```
+
+   If the download command is complex, write a small `fetch_data.sh` and run
+   that in the background instead of inlining it.
+
+2. Upload in the same script, or as a second background job:
+
+   ```bash
+   nohup bash -c '
+     set -euo pipefail
+     rsync -avP .rgpu/cache/<name>/ \
+       <alias>:<remote_root>/<project>/data/<name>/
+   ' > .rgpu/cache/<name>-upload.log 2>&1 &
+   echo $!
+   ```
+
+   Without `rsync` (for example Windows without WSL), use `scp -r` or tar over
+   SSH:
+
+   ```bash
+   tar -C .rgpu/cache/<name> -czf - . | \
+     ssh <alias> "mkdir -p <remote_root>/<project>/data/<name> && \
+       tar -xzf - -C <remote_root>/<project>/data/<name>"
+   ```
+
+   On Windows without Git Bash/WSL, use PowerShell `Start-Process` with
+   `-RedirectStandardOutput` and `-RedirectStandardError`, or run the same
+   commands inside WSL.
+
+3. Report the local PID and log path, then return control. Do not poll.
+
+   Check later only when the user asks or when the data is needed:
+
+   ```bash
+   ps -p <local-pid> -o pid,etime,cmd || echo local-done
+   tail -n 50 .rgpu/cache/<name>.log
+   ssh <alias> "du -sh <remote_root>/<project>/data/<name>; \
+     ls -lh <remote_root>/<project>/data/<name> | head"
+   ```
+
+   Verify before deleting the local cache:
+
+   ```bash
+   sha256sum .rgpu/cache/<name>/<file>
+   ssh <alias> "sha256sum <remote_root>/<project>/data/<name>/<file>"
+   ```
+
+   On macOS use `shasum -a 256`. Keep the local cache until the remote copy is
+   verified; remove it only with the user's agreement.
+
+Never upload datasets into `source/`; they belong in `data/`. Keep tokens in
+the environment or the tool's credential store, never in the command line or a
+log.
 
 ## 10. Troubleshooting
 
