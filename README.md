@@ -254,6 +254,8 @@ GPU vendor, a scheduler, or an output layout.
   `ProxyCommand`.
 - `data/`, `logs/`, `.git/`, `.rgpu/`, virtualenvs, caches, `.env*`, `*.pem` and
   `*.key` are excluded from `push` by default.
+- Dataset/tracker tokens belong in a server-side `chmod 600` file entered
+  through a private prompt; never paste a token into a command or a job name.
 - `stop`, `push --prune`, `--force` overwrites, deleting remote files and large
   pulls ask for confirmation.
 - The skill runs commands that your agent writes. Review them before running on

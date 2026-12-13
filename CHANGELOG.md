@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — 2026-12-13
+
+- Avoid token literals in documented commands; use a private prompt or
+  `read -s` for dataset credentials.
+
 ## 0.3.0 — 2026-12-13
 
 - Replace the persistent SSH daemon with short SSH per command.

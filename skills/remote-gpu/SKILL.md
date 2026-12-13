@@ -39,8 +39,9 @@ where no project directory or durable job is involved.
    configured size limit, `push --prune`, `--force` overwrites, deleting remote
    files, or launching a multi-GPU job. Pass `--yes` only after the user agrees.
 7. **No secrets in commands.** Put dataset/tracker API tokens in a server-side
-   file with `chmod 600` (or the platform's credential store). `rgpu run` logs
-   commands.
+   file with `chmod 600` (or the platform's credential store). Use a private
+   prompt or `read -s`; never paste the token into a command, a job name, a log
+   line or the repository. `rgpu run` logs commands.
 8. **First use needs confirmation.** Do not upload a project or start a job
    until the user has agreed on the host and project. Check `rgpu status` first.
 9. **The host is chosen by the user; never assume one.** Use `rgpu host list`

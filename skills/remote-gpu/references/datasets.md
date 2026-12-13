@@ -55,11 +55,15 @@ dataset transfer tool.
 
 ## Tokens and gated datasets
 
-Keep the token in a server-side file with `chmod 600`, not in the command line:
+Keep the token in a server-side file with `chmod 600`, not in the command line.
+Ask the user to enter it through a private prompt, or run this interactively so
+the value is not echoed into the transcript:
 
 ```bash
 mkdir -p ~/.config/<project>
-printf '%s\n' '<token>' > ~/.config/<project>/env
+read -r -s -p "Token: " TOKEN
+printf '%s\n' "$TOKEN" > ~/.config/<project>/env
+unset TOKEN
 chmod 600 ~/.config/<project>/env
 ```
 

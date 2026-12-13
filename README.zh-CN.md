@@ -246,6 +246,8 @@ Slurm 下加 `--gres=gpu:<count>`，在 Kubernetes 下设置 `nvidia.com/gpu`。
   `ssh_args`/`ssh_extra_args`；克隆下来的仓库无法注入 `ProxyCommand`。
 - `data/`、`logs/`、`.git/`、`.rgpu/`、虚拟环境、缓存、`.env*`、`*.pem`、
   `*.key` 默认不会推送。
+- 数据集/tracker token 放在服务器侧 `chmod 600` 文件里，通过私密提示输入；
+  不要把 token 粘进命令或 job 名称。
 - `stop`、`push --prune`、`--force` 覆盖、删除远端文件、大文件拉取都会要求
   确认。
 - skill 执行的是 agent 写出的命令；在共享机器上运行前请先检查。
