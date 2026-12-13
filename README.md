@@ -1,62 +1,49 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+    <img src="assets/banner-light.svg" alt="remote-gpu" width="100%">
+  </picture>
+</p>
 
-# remote-gpu
+<p align="center">
+  <a href="https://github.com/L-Z-M-Happy/remote-gpu/releases"><img src="https://img.shields.io/github/v/release/L-Z-M-Happy/remote-gpu?style=flat-square&amp;color=14b8a6" alt="release"></a>
+  <img src="https://img.shields.io/badge/license-MIT-6366f1?style=flat-square" alt="MIT">
+  <img src="https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square" alt="Python 3.9+">
+  <img src="https://img.shields.io/badge/tests-38-22c55e?style=flat-square" alt="38 tests">
+  <img src="https://img.shields.io/badge/remote-Linux-f59e0b?style=flat-square" alt="Remote Linux">
+  <img src="https://img.shields.io/badge/agent-skill-0ea5e9?style=flat-square" alt="Agent Skill">
+</p>
 
-**Keep code local. Run GPU experiments on a remote Linux server.**
+<h3 align="center">Keep code local. Run GPU experiments on a remote Linux server.</h3>
 
-A small Agent Skill: one Markdown contract, one sync helper, no daemon.
-
-</div>
+<p align="center">
+  A small Agent Skill: one Markdown contract, one sync helper, no daemon.
+</p>
 
 ---
 
-## What it does
+## Why
 
-- Syncs local code into `<remote_root>/<project>/source/`.
-- **Local deletions propagate** to the remote `source/`.
-- Keeps `data/`, `logs/` and project-defined outputs on the server, outside
-  the mirrored `source/`.
-- Runs long experiments with `nohup`, records the PID and log path.
-- Lets the agent inspect `ps`, `tail`, `nvidia-smi` and output files directly.
-- Defaults to the GPU with the most free memory.
-- Includes passwordless SSH setup instructions, including Windows.
+Most "remote GPU" setups start with a daemon, a scheduler, a manifest, and a
+CLI. This one starts with a simpler question: *what would an agent do if it
+only had `ssh`?*
 
-It does **not** include a daemon, a scheduler abstraction, a host registry, a
-manifest system, or a CLI. The only required script is `scripts/sync.py`;
-`examples/` contains optional helper scripts.
+`remote-gpu` gives the agent a clear contract: sync code into `source/`, run
+the experiment with `setsid nohup`, write one JSON file per job, and inspect
+`ps`, `tail`, and `nvidia-smi` directly. There is no control plane to keep
+alive.
 
-## Remote layout
+## What you get
 
-```text
-<remote_root>/<project>/
-├── source/              # code, sync target
-├── data/                # datasets, never synced
-├── logs/                # log tree, never synced
-├── .rgpu/jobs/          # job metadata: PID, log path, GPU
-└── .rgpu-remote.json    # project marker
-```
-
-`outputs/`, `checkpoints/`, `runs/`, `eval/`, etc. are project-defined. The
-skill does not create or assume them.
-
-`source/` is an exact mirror. Anything created there that does not exist
-locally is deleted by the next sync; write results to `../outputs` or list the
-path in `.rgpuignore`.
-
-`.rgpu/jobs/<job>.json` records `job`, `pid`, `pgid`, `process_group`,
-`script`, `log`, `gpu` and `started_at`. `SKILL.md` defines the schema; read it
-with `cat` instead of grepping for `"pid"`.
-
-## Optional helper examples
-
-- `examples/pick_gpu.sh` — print the GPU with the most free memory.
-- `examples/launch_job.sh` — pick a GPU, start `setsid nohup`, write job metadata.
-- `examples/job_status.sh` — show status/logs, or stop a job.
-- `examples/run_exp.sh` — project-side experiment template.
-
-These are reference templates, not a fixed workflow. The agent generates the
-launcher and status commands that fit the project; the metadata schema and
-safety rules in `SKILL.md` still apply.
+| Feature | What it means |
+|---|---|
+| **One-way sync** | Local code is the source of truth; deletions propagate to remote `source/`. |
+| **GPU-aware** | Picks the card with the most free memory unless you name one. |
+| **Survives disconnect** | `setsid nohup` + PID/PGID metadata + a log tree. |
+| **Ask-first Python env** | Lists conda environments or offers Miniconda; never defaults to `base` or `myenv`. |
+| **Safe by default** | Dry-run, project marker, exact-mirror warning, and `--adopt` for existing folders. |
+| **Tiny** | One required script, stdlib only, no third-party packages. |
 
 ## Install
 
@@ -64,67 +51,132 @@ safety rules in `SKILL.md` still apply.
 npx skills add L-Z-M-Happy/remote-gpu
 ```
 
-Or copy this repository's `SKILL.md`, `scripts/`, `examples/` and `tests/` into
-your agent's skill folder.
+Or copy `SKILL.md`, `scripts/`, `examples/`, and `tests/` into your agent's
+skill folder.
 
 ## Quick start
 
-Set `SKILL_DIR` to the folder containing this repository's `SKILL.md`.
-Run the commands from the project root, or pass `--project <path>` to
-`sync.py`.
+Set `SKILL_DIR` to the folder containing `SKILL.md`, and run commands from your
+project root.
 
-```bash
-# 1. Configure the host once
-#    See SKILL.md for ssh-keygen / ssh-copy-id / ~/.ssh/config.
+### 1. Configure the host once
 
-# 2. Tell sync.py where the project goes
-mkdir -p .rgpu && cat > .rgpu/config.json <<'EOF'
-{"host": "gpu2", "remote_root": "/data/work"}
-EOF
+Add an alias to `~/.ssh/config` (see `SKILL.md` for `ssh-keygen` and
+`ssh-copy-id`):
 
-# 3. Preview and sync
-python "$SKILL_DIR/scripts/sync.py" --dry-run
-python "$SKILL_DIR/scripts/sync.py"
-
-# 4. Pick the GPU with the most free memory
-ssh gpu2 "nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits"
-
-# 5. Choose the Python environment
-#    If you did not name one, the agent lists `conda env list` or offers to
-#    install Miniconda. Do not default to base/myenv.
-
-# 6. Launch a background experiment
-ssh gpu2 'cd /data/work/<project>/source && \
-  mkdir -p ../logs/exp1 && \
-  PYTHON=<absolute-python> CUDA_VISIBLE_DEVICES=<index> setsid nohup bash run_exp.sh \
-  > ../logs/exp1/train.log 2>&1 < /dev/null & \
-  echo $!'
+```text
+Host gpu2
+  HostName 10.0.0.10
+  User root
+  Port 22
+  IdentityFile ~/.ssh/id_ed25519_rgpu
 ```
 
-Record the returned PID, its PGID, `process_group`, `script`, `log`, `gpu` and
-start time in `.rgpu/jobs/exp1.json` (schema in `SKILL.md`). Or use
-`examples/launch_job.sh`, which does that in one step.
+Then verify passwordless login:
 
-## What the agent does
+```bash
+ssh -o BatchMode=yes gpu2 true
+```
 
-The agent reads `SKILL.md` and executes normal SSH commands:
+### 2. Point the project at the server
 
-- asks for host/port/user/password when passwordless SSH is missing;
-- runs `scripts/sync.py` before an experiment;
-- checks `nvidia-smi` and chooses the card with the most free memory;
-- asks which Python environment to use, listing conda environments or offering
-  Miniconda when none exists;
-- launches `nohup`, writes `.rgpu/jobs/<job>.json`;
-- checks `ps`, `tail`, `nvidia-smi`, `ls`;
-- stops with `kill`;
-- pulls only the outputs the user needs.
+```bash
+mkdir -p .rgpu
+cat > .rgpu/config.json <<'EOF'
+{"host": "gpu2", "remote_root": "/data/work"}
+EOF
+```
 
-## Requirements
+### 3. Preview and sync
 
-- Local: Python 3.9+, OpenSSH, `tar` (Windows 10+ ships it).
-- Remote: Linux, `bash`, `tar`, `nvidia-smi` for NVIDIA GPUs. `conda` is
-  optional; Miniconda can be installed after asking.
-- No third-party Python packages.
+```bash
+python "$SKILL_DIR/scripts/sync.py" --dry-run
+python "$SKILL_DIR/scripts/sync.py"
+```
+
+> [!NOTE]
+> `source/` is an exact mirror. Write results to `../outputs` or add them to
+> `.rgpuignore`; otherwise the next sync removes them.
+
+### 4. Pick a GPU and an environment
+
+```bash
+bash "$SKILL_DIR/examples/pick_gpu.sh" --host gpu2
+```
+
+If you did not name a Python environment, the agent lists `conda env list` or
+offers to install Miniconda. It never assumes `base` or `myenv`.
+
+### 5. Launch
+
+```bash
+bash "$SKILL_DIR/examples/launch_job.sh" \
+  --name exp1 \
+  --script run_exp.sh \
+  --python /root/miniconda3/envs/project/bin/python
+```
+
+The helper writes `.rgpu/jobs/exp1.json` and checks that the process is alive
+after one second.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Local project] -->|sync.py<br/>tar over SSH| B[Remote source/]
+    B -->|setsid nohup| C[Experiment]
+    C --> D[logs/]
+    C --> E[.rgpu/jobs/job.json]
+    F[(data/)] -.-> C
+```
+
+The agent reads the same files a human would: `ps`, `tail`, `nvidia-smi`, and
+the JSON metadata. No hidden state.
+
+## Remote layout
+
+```text
+<remote_root>/<project>/
+├── source/              # code, exact mirror
+├── data/                # datasets, never synced
+├── logs/                # log tree, never synced
+├── .rgpu/jobs/          # job metadata
+└── .rgpu-remote.json    # project marker
+```
+
+`outputs/`, `checkpoints/`, `runs/`, `eval/` are project-defined. The skill
+does not create or assume them.
+
+## Python environment
+
+```mermaid
+flowchart TD
+    A[User named an environment?] -->|yes| B[Use it]
+    A -->|no| C{conda on the server?}
+    C -->|yes| D[conda env list → ask which one]
+    C -->|no| E[Ask to install Miniconda]
+    E --> F[Install under $HOME/miniconda3]
+```
+
+`examples/run_exp.sh` requires `PYTHON`; it fails with a clear message instead
+of silently using the wrong interpreter. `launch_job.sh --python` exports it
+for the job.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `python sync.py` | Sync code and propagate deletions. |
+| `python sync.py --dry-run` | List the full upload and stale paths; change nothing. |
+| `python sync.py --no-delete` | Upload only; keep remote-only files. |
+| `python sync.py --adopt` | Take over a non-empty remote folder you own. |
+| `examples/pick_gpu.sh` | Print the GPU with the most free memory. |
+| `examples/launch_job.sh` | Start a job, record PID/PGID/log/GPU, check liveness. |
+| `examples/job_status.sh` | Show status/logs, or stop the process group. |
+| `examples/run_exp.sh` | Project-side experiment template. |
+
+`examples/` are reference templates. The agent generates the launcher that fits
+the project; the metadata schema and safety rules in `SKILL.md` still apply.
 
 ## Tests
 
@@ -132,16 +184,37 @@ The agent reads `SKILL.md` and executes normal SSH commands:
 python -m unittest discover -s tests
 ```
 
-- `tests/test_skill.py` — sync validation, exclude rules, marker/adopt, dry-run.
-- `tests/test_helpers.py` — helper execution against `tests/fake_ssh.py`:
-  CRLF metadata, PGID mismatch, orphan groups, duplicate jobs, launch.
-- `tests/test_sync_e2e.py` — real filesystem plus fake ssh: deletion
-  propagation, dry-run, file↔directory changes.
+```text
+Ran 38 tests
+OK
+```
 
-The helper tests need Git Bash on Windows and are skipped when no usable bash
-is found. `tests/fake_ssh.py` is a test double, not part of the skill.
+- `test_skill.py` — sync validation, excludes, marker/adopt, dry-run.
+- `test_helpers.py` — helper execution against a fake ssh: CRLF metadata, PGID
+  mismatch, orphan groups, duplicate jobs, launch.
+- `test_sync_e2e.py` — real filesystem + fake ssh: deletion propagation,
+  dry-run, file↔directory changes.
+
+## Requirements
+
+- **Local:** Python 3.9+, OpenSSH, `tar` (Windows 10+ ships it).
+- **Remote:** Linux, `bash`, `tar`, `nvidia-smi` for NVIDIA GPUs. `conda` is
+  optional; Miniconda can be installed after asking.
+- **No** third-party Python packages.
+
+## Safety
+
+- Run `--dry-run` before the first deletion-enabled sync.
+- Do not sync while a job is running; `source/` is replaced under it.
+- Treat `.rgpu/config.json` as untrusted input; a `host` starting with `-` is
+  an SSH option injection.
+- Never put passwords or tokens in a command or a log.
+- Ask before deleting a non-empty remote directory or stopping a job.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
 
+<p align="center">
+  <sub>Built for agents that would rather run the experiment than babysit SSH.</sub>
+</p>
