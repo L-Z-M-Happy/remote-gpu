@@ -23,6 +23,18 @@ python "$SKILL_DIR/scripts/sync.py"
 
 If the skill was copied into the project, `scripts/sync.py` is also valid.
 
+## Optional helper examples
+
+`examples/` contains small reference scripts. They are optional; use them from
+bash/WSL/Git Bash, or read them as patterns:
+
+- `examples/pick_gpu.sh` — print the GPU with the most free memory.
+- `examples/launch_job.sh` — pick a GPU, start `nohup`, write `.rgpu/jobs/<job>.json`.
+- `examples/job_status.sh` — show status/logs, or stop a job.
+- `examples/run_exp.sh` — project-side experiment template.
+
+`scripts/sync.py` remains the only required script.
+
 ## Hard rules
 
 1. **Local code is the source of truth.** Edit locally, then sync.
@@ -245,6 +257,12 @@ If the largest free memory is below the project's estimated requirement, tell
 the user before launching. If `nvidia-smi` is missing, skip the selection and
 run without `CUDA_VISIBLE_DEVICES`.
 
+Or use the example helper:
+
+```bash
+bash "$SKILL_DIR/examples/pick_gpu.sh" --host <alias>
+```
+
 ## 4. Run an experiment in the background
 
 Put the exact command in a project script, for example `run_exp.sh`:
@@ -280,12 +298,25 @@ The log path is chosen by the project. It can be `logs/exp1/train.log`,
 
 Do not try to quote a complex command inline; write a script.
 
+Or use the example helper (it reads `.rgpu/config.json` when `--host/--root`
+are omitted):
+
+```bash
+bash "$SKILL_DIR/examples/launch_job.sh" --name exp1 --script run_exp.sh
+```
+
 ## 5. Check status and outputs
 
 Read the job metadata first:
 
 ```bash
 ssh <alias> "cat <remote_root>/<project>/.rgpu/jobs/exp1.json"
+```
+
+Or use the example helper:
+
+```bash
+bash "$SKILL_DIR/examples/job_status.sh" --name exp1
 ```
 
 Is the process alive?
@@ -340,6 +371,12 @@ ssh <alias> 'cd <remote_root>/<project>; \
 
 If child processes remain, use `pkill -P <pid>` or kill the process group;
 ask before killing anything that is not yours.
+
+Or use the example helper:
+
+```bash
+bash "$SKILL_DIR/examples/job_status.sh" --name exp1 --stop
+```
 
 ## 7. Pull results
 

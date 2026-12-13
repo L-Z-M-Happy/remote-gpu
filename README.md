@@ -21,8 +21,8 @@ A small Agent Skill: one Markdown contract, one sync helper, no daemon.
 - Includes passwordless SSH setup instructions, including Windows.
 
 It does **not** include a daemon, a scheduler abstraction, a host registry, a
-manifest system, or a CLI. The only script is `scripts/sync.py`, and it only
-syncs code.
+manifest system, or a CLI. The only required script is `scripts/sync.py`;
+`examples/` contains optional helper scripts.
 
 ## Remote layout
 
@@ -37,6 +37,16 @@ syncs code.
 
 `outputs/`, `checkpoints/`, `runs/`, `eval/`, etc. are project-defined. The
 skill does not create or assume them.
+
+## Optional helper examples
+
+- `examples/pick_gpu.sh` — print the GPU with the most free memory.
+- `examples/launch_job.sh` — pick a GPU, start `nohup`, write job metadata.
+- `examples/job_status.sh` — show status/logs, or stop a job.
+- `examples/run_exp.sh` — project-side experiment template.
+
+They are reference helpers for bash/WSL/Git Bash; the agent can also use the
+inline commands in `SKILL.md`.
 
 ## Install
 
