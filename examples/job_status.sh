@@ -16,10 +16,11 @@ PROJECT="."
 TAIL=100
 STOP=0
 LOGS_ONLY=0
+FORCE=0
 
 usage() {
   echo "usage: $0 --name NAME [--host ALIAS] [--root PATH] [--project DIR]" >&2
-  echo "       [--tail N] [--logs-only] [--stop]" >&2
+  echo "       [--tail N] [--logs-only] [--stop] [--force]" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -31,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --tail) TAIL="${2:-100}"; shift 2 ;;
     --stop) STOP=1; shift ;;
     --logs-only) LOGS_ONLY=1; shift ;;
+    --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
@@ -88,7 +90,7 @@ if [[ -z "${META_JSON//[[:space:]]/}" ]]; then
   exit 1
 fi
 
-IFS=$'\t' read -r PID LOG_REL GPU STARTED SCRIPT < <(
+IFS=$'\x1f' read -r PID LOG_REL GPU STARTED SCRIPT PGID PROCESS_GROUP < <(
   "$PY" -c '
 import json
 import sys
@@ -102,7 +104,9 @@ print(
     data.get("gpu") or "",
     data.get("started_at", ""),
     data.get("script", ""),
-    sep="\t",
+    data.get("pgid", ""),
+    "1" if data.get("process_group") else "0",
+    sep="\x1f",
 )
 ' "$META_JSON"
 )
@@ -122,14 +126,59 @@ q() {
 }
 
 if [[ "$STOP" -eq 1 ]]; then
-  echo "stopping $NAME (pid $PID) on $HOST"
-  if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" "kill $(q "$PID")"; then
-    echo "ERROR: kill failed" >&2
+  [[ "$PGID" =~ ^[0-9]+$ ]] || PGID="$PID"
+  ARGS="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "ps -p $(q "$PID") -o args= 2>/dev/null || true")" || {
+    echo "ERROR: cannot inspect pid $PID on $HOST" >&2
+    exit 1
+  }
+  if [[ -z "${ARGS//[[:space:]]/}" ]]; then
+    echo "not running: $NAME (pid $PID)"
+    exit 0
+  fi
+  if [[ -n "$SCRIPT" ]]; then
+    SCRIPT_BASE="$(basename "$SCRIPT")"
+    if [[ "$ARGS" != *"$SCRIPT_BASE"* ]]; then
+      echo "WARNING: pid $PID does not look like job $NAME ($SCRIPT)" >&2
+      echo "  ps: $ARGS" >&2
+      if [[ "$FORCE" -ne 1 ]]; then
+        echo "Refusing to stop; pass --force to stop pid $PID anyway" >&2
+        exit 1
+      fi
+    fi
+  elif [[ "$FORCE" -ne 1 ]]; then
+    echo "WARNING: metadata has no script; pass --force to stop pid $PID" >&2
+    echo "  ps: $ARGS" >&2
     exit 1
   fi
-  sleep 1
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-    "ps -p $(q "$PID") -o pid,cmd || echo stopped"
+
+  echo "stopping $NAME (pid $PID) on $HOST"
+  if [[ "$PROCESS_GROUP" == "1" ]] && (( PGID > 1 )); then
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -TERM -$PGID 2>/dev/null || true"
+    sleep 2
+    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -0 -$PGID 2>/dev/null"; then
+      ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+        "kill -KILL -$PGID 2>/dev/null || true"
+    fi
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "pkill -TERM -P $(q "$PID") 2>/dev/null || true; kill -TERM $(q "$PID") 2>/dev/null || true"
+    sleep 2
+    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -0 $(q "$PID") 2>/dev/null"; then
+      ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+        "kill -KILL $(q "$PID") 2>/dev/null || true"
+    fi
+  fi
+
+  if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "kill -0 $(q "$PID") 2>/dev/null"; then
+    echo "WARNING: pid $PID still exists; check children/GPU" >&2
+    exit 1
+  fi
+  echo "stopped"
   exit 0
 fi
 

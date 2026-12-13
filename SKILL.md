@@ -33,6 +33,11 @@ bash/WSL/Git Bash, or read them as patterns:
 - `examples/job_status.sh` — show status/logs, or stop a job.
 - `examples/run_exp.sh` — project-side experiment template.
 
+`launch_job.sh` checks that the script exists and that the process is still
+alive after 1 second. `job_status.sh --stop` checks that the PID still matches
+the recorded script and stops the process group; use `--force` only when you
+are sure.
+
 `scripts/sync.py` remains the only required script.
 
 ## Hard rules
@@ -377,6 +382,9 @@ Or use the example helper:
 ```bash
 bash "$SKILL_DIR/examples/job_status.sh" --name exp1 --stop
 ```
+
+`job_status.sh --stop` verifies the PID still matches the recorded script and
+stops the process group. Pass `--force` only after confirming the PID is yours.
 
 ## 7. Pull results
 

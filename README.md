@@ -107,6 +107,15 @@ The agent reads `SKILL.md` and executes normal SSH commands:
 - Remote: Linux, `bash`, `tar`, `nvidia-smi` for NVIDIA GPUs.
 - No third-party Python packages.
 
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+The shell syntax check runs on Linux/macOS; on Windows it is skipped (run
+`bash -n examples/*.sh` in WSL/Git Bash manually).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

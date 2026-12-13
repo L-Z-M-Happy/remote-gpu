@@ -18,6 +18,7 @@ import fnmatch
 import json
 import os
 import posixpath
+import re
 import shlex
 import subprocess
 import sys
@@ -54,6 +55,31 @@ def quote(value: str) -> str:
     return shlex.quote(str(value))
 
 
+def validate_host(host: str) -> str:
+    host = str(host or "").strip()
+    if not host:
+        raise SyncError("host is empty")
+    if host.startswith("-") or any(ch.isspace() for ch in host):
+        raise SyncError(f"invalid host: {host!r}")
+    if not re.fullmatch(r"[A-Za-z0-9_.@:%\[\]-]+", host):
+        raise SyncError(f"invalid host: {host!r}")
+    return host
+
+
+def validate_remote_root(root: str) -> str:
+    root = str(root or "").strip()
+    if not root.startswith("/"):
+        raise SyncError("remote_root must be an absolute POSIX path")
+    if "\x00" in root or "\n" in root or "\r" in root:
+        raise SyncError("remote_root contains a control character")
+    if ".." in root.split("/"):
+        raise SyncError("remote_root must not contain ..")
+    normalized = posixpath.normpath(root)
+    if normalized == "/":
+        raise SyncError("remote_root must not be /")
+    return normalized
+
+
 def read_json(path: Path, default):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -71,6 +97,8 @@ def ssh(host: str, command: str, input_bytes: bytes | None = None, timeout: int 
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
+            "-o",
+            "LogLevel=ERROR",
             host,
             command,
         ],
@@ -146,11 +174,15 @@ def collect_files(project: Path, patterns: list[str]) -> list[str]:
         keep = []
         for name in sorted(dirs):
             rel = name if rel_root == "." else f"{rel_root}/{name}"
+            if "\n" in rel or "\r" in rel:
+                raise SyncError(f"file name contains a newline: {rel!r}")
             if not excluded(rel, patterns):
                 keep.append(name)
         dirs[:] = keep
         for name in sorted(names):
             rel = name if rel_root == "." else f"{rel_root}/{name}"
+            if "\n" in rel or "\r" in rel:
+                raise SyncError(f"file name contains a newline: {rel!r}")
             if excluded(rel, patterns):
                 continue
             path = root_path / name
@@ -170,7 +202,12 @@ def ensure_remote(
     host: str, remote_dir: str, project: Path, adopt: bool, dry_run: bool = False
 ) -> None:
     marker = marker_path(remote_dir)
-    text = remote_text(host, f"cat {quote(marker)} 2>/dev/null || true").strip()
+    marker_raw = remote_text(
+        host,
+        f"printf '\\n__RGP_MARKER__\\n'; "
+        f"cat {quote(marker)} 2>/dev/null || true",
+    )
+    text = marker_raw.split("__RGP_MARKER__", 1)[-1].strip()
     expected = {
         "project": project.name,
         "local_root": str(project),
@@ -193,12 +230,14 @@ def ensure_remote(
                 "pass --adopt if you moved this project"
             )
     else:
-        probe = remote_text(
+        probe_raw = remote_text(
             host,
+            f"printf '\\n__RGP_PROBE__\\n'; "
             f"test -d {quote(remote_dir)} && "
             f"find {quote(remote_dir)} -mindepth 1 -maxdepth 1 -print -quit "
             "|| true",
-        ).strip()
+        )
+        probe = probe_raw.split("__RGP_PROBE__", 1)[-1].strip()
         if probe and not adopt:
             raise SyncError(
                 f"{remote_dir} is not empty and has no marker; "
@@ -307,17 +346,28 @@ def push_tar(
 
 
 def remote_files(host: str, remote_dir: str, patterns: list[str]) -> list[str]:
-    text = remote_text(
+    proc = ssh(
         host,
+        f"printf '\\n__RGP_FILES__\\n'; "
         f"cd {quote(posixpath.join(remote_dir, 'source'))} 2>/dev/null "
-        "&& find . -type f -print 2>/dev/null || true",
+        "&& find . -type f -print0 2>/dev/null || true",
+        timeout=60,
     )
+    if proc.returncode != 0:
+        raise SyncError(
+            "cannot list remote files: "
+            + (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        )
+    data = proc.stdout.split(b"__RGP_FILES__", 1)[-1].lstrip(b"\r\n")
     result = []
-    for line in text.splitlines():
-        rel = line.strip()
-        if not rel.startswith("./"):
+    for chunk in data.split(b"\0"):
+        if not chunk:
             continue
-        rel = rel[2:]
+        rel = chunk.decode("utf-8", "replace")
+        if rel.startswith("./"):
+            rel = rel[2:]
+        if "\n" in rel or "\r" in rel:
+            raise SyncError(f"remote file name contains a newline: {rel!r}")
         if rel and not excluded(rel, patterns):
             result.append(rel)
     return result
@@ -364,12 +414,14 @@ def main(argv: list[str] | None = None) -> int:
     remote_root = args.remote_root or config.get("remote_root") or ""
     if not host:
         raise SyncError("no host; pass --host <alias> or write .rgpu/config.json")
-    if not remote_root or not remote_root.startswith("/"):
+    if not remote_root:
         raise SyncError(
-            "no absolute remote root; pass --remote-root /path or write .rgpu/config.json"
+            "no remote root; pass --remote-root /path or write .rgpu/config.json"
         )
+    host = validate_host(host)
+    remote_root = validate_remote_root(remote_root)
 
-    remote_dir = posixpath.join(remote_root.rstrip("/"), project.name)
+    remote_dir = posixpath.join(remote_root, project.name)
     patterns = load_patterns(project, args.exclude)
     files = collect_files(project, patterns)
 

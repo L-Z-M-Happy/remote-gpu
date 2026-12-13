@@ -122,23 +122,51 @@ esac
 
 REMOTE_SCRIPT="$(cat <<EOF
 cd $(q "$REMOTE_SOURCE") || exit 1
+if [ ! -f $(q "$SCRIPT_PATH") ]; then
+  echo "script not found: $(q "$SCRIPT_PATH")"
+  exit 1
+fi
 mkdir -p $(q "$(dirname "$LOG_PATH")") || exit 1
 ${GPU:+export CUDA_VISIBLE_DEVICES=$(q "$GPU")}
-nohup bash $(q "$SCRIPT_PATH") > $(q "$LOG_PATH") 2>&1 &
-echo \$!
+if command -v setsid >/dev/null 2>&1; then
+  setsid nohup bash $(q "$SCRIPT_PATH") > $(q "$LOG_PATH") 2>&1 < /dev/null &
+  setsid_used=1
+else
+  nohup bash $(q "$SCRIPT_PATH") > $(q "$LOG_PATH") 2>&1 < /dev/null &
+  setsid_used=0
+fi
+pid=\$!
+sleep 0.2
+pgid=\$(ps -o pgid= -p "\$pid" 2>/dev/null | tr -d ' ')
+printf 'PID=%s\\n' "\$pid"
+printf 'PGID=%s\\n' "\${pgid:-\$pid}"
+printf 'SETSID=%s\\n' "\$setsid_used"
 EOF
 )"
 
 OUT="$(printf '%s\n' "$REMOTE_SCRIPT" | ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" "bash -s" 2>&1)"
-PID="$(printf '%s\n' "$OUT" | tr -d '\r' | awk 'NF { last=$0 } END { print last }')"
+PID="$(printf '%s\n' "$OUT" | sed -n 's/^PID=//p' | tail -n1 | tr -d '\r')"
+PGID="$(printf '%s\n' "$OUT" | sed -n 's/^PGID=//p' | tail -n1 | tr -d '\r')"
+SETSID="$(printf '%s\n' "$OUT" | sed -n 's/^SETSID=//p' | tail -n1 | tr -d '\r')"
 if ! [[ "$PID" =~ ^[0-9]+$ ]]; then
   echo "ERROR: launch failed:" >&2
   echo "$OUT" >&2
   exit 1
 fi
+[[ "$PGID" =~ ^[0-9]+$ ]] || PGID="$PID"
+[[ "$SETSID" == "1" ]] || SETSID=0
+
+sleep 1
+if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "kill -0 $(q "$PID") 2>/dev/null"; then
+  echo "ERROR: job is not running after 1s (pid $PID)" >&2
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "tail -n 40 $(q "$LOG_PATH") 2>/dev/null || true" >&2
+  exit 1
+fi
 
 STARTED="$(date -Is)"
-META="$("$PY" - "$NAME" "$PID" "$LOG_REL" "$GPU" "$STARTED" "$SCRIPT" <<'PY'
+META="$("$PY" - "$NAME" "$PID" "$LOG_REL" "$GPU" "$STARTED" "$SCRIPT" "$PGID" "$SETSID" <<'PY'
 import json
 import sys
 print(json.dumps({
@@ -148,6 +176,8 @@ print(json.dumps({
     "gpu": sys.argv[4] or None,
     "started_at": sys.argv[5],
     "script": sys.argv[6],
+    "pgid": int(sys.argv[7]),
+    "process_group": sys.argv[8] == "1",
 }, ensure_ascii=False))
 PY
 )"

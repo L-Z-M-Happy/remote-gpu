@@ -6,7 +6,8 @@ echo "START $(date -Is) GPU=${CUDA_VISIBLE_DEVICES:-none}"
 nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits
 
 # Activate the project environment.
+CONDA_ENV="${CONDA_ENV:-myenv}"
 source /opt/conda/etc/profile.d/conda.sh
-conda activate <env>
+conda activate "$CONDA_ENV"
 
 python train.py --config configs/exp1.yaml
