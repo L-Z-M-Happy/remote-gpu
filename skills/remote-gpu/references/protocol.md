@@ -103,7 +103,7 @@ The daemon binds `127.0.0.1:<random>` and writes `.rgpu/session.json`:
   "host": "gpu2",
   "remote_dir": "/data/work/myproj",
   "started_at": "...",
-  "version": "0.2.0"
+  "version": "0.2.1"
 }
 ```
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 — 2026-12-13
+
+- Only prompt for a password when the key test actually fails.
+
 ## 0.2.0 — 2026-12-13
 
 - Package the project as a portable Agent Skill (`SKILL.md`) installable with

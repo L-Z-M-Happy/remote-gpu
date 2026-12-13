@@ -264,9 +264,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         key, pubkey, key_created = ensure_key(args.alias, args.identity_file)
-        password = core.read_password(
-            args.password_env, f"Password for {args.user}@{args.hostname}: "
-        )
+        password = ""
         fingerprint = ""
         mode = args.ssh_mode
         if args.no_ssh_config:
@@ -296,6 +294,9 @@ def main(argv: list[str] | None = None) -> int:
             args.hostname, args.port, args.user, key
         )
         if not key_ok:
+            password = core.read_password(
+                args.password_env, f"Password for {args.user}@{args.hostname}: "
+            )
             if not password:
                 raise BootstrapError(
                     "passwordless SSH is not configured and no password was "
