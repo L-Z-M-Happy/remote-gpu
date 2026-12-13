@@ -61,8 +61,13 @@ OUT="$(
   ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     'command -v nvidia-smi >/dev/null 2>&1 && \
      nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits || true' \
-    2>/dev/null
+    2>&1
 )"
+RC=$?
+if [[ "$RC" -ne 0 ]]; then
+  echo "ERROR: ssh failed: $OUT" >&2
+  exit 1
+fi
 if [[ -z "${OUT//[[:space:]]/}" ]]; then
   echo "none"
   exit 0
