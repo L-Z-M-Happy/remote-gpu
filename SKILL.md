@@ -114,7 +114,8 @@ launchers and the examples use the same fields:
 - `pid` and `pgid` are integers; `pgid` is the process group id.
 - `process_group` is `true` only when the job was started with `setsid`.
 - `script` is the path given to the launcher; relative paths resolve under
-  `source/`. `log` is relative to the project root.
+  `source/`. `log` follows the same rule: relative to the project root,
+  absolute stays absolute.
 - `gpu` may be `null` when no card was selected.
 
 Read the JSON with `cat` and parse it; do not grep for `"pid"`, because
@@ -234,14 +235,21 @@ What it does:
 - never touches project-level `data/`, `logs/`, `outputs/` or other
   directories outside `source/`.
 
-Default excludes are root-anchored:
+Default excludes:
 
 ```text
-/.git/
-/.rgpu/
-/data/
-/logs/
+.git/       # any depth
+/.rgpu/     # project root only
+/data/      # project root only
+/logs/      # project root only
 ```
+
+Pattern rules:
+
+- a leading `/` anchors the pattern to the project root;
+- a trailing `/` matches a directory and everything under it;
+- `*` stays inside one path segment; `**` matches any number of segments;
+- without `/`, a pattern matches a file or directory name at any depth.
 
 Caches and secrets are also excluded (`__pycache__/`, `.venv/`, `.env*`,
 `*.pem`, `*.key`). Add project-specific patterns to `.rgpuignore`:
@@ -272,7 +280,7 @@ behave differently, and it does not write the marker):
 
 ```bash
 rsync -az --delete \
-  --exclude '/.git/' --exclude '/.rgpu/' --exclude '/data/' --exclude '/logs/' \
+  --exclude '.git/' --exclude '/.rgpu/' --exclude '/data/' --exclude '/logs/' \
   --exclude '__pycache__/' --exclude '*.pyc' \
   --exclude '.pytest_cache/' --exclude '.mypy_cache/' --exclude '.ipynb_checkpoints/' \
   --exclude '.venv/' --exclude 'venv/' \
@@ -443,10 +451,12 @@ If `process_group` is false, signal the children first, then the parent:
 ssh <alias> "pkill -TERM -P <pid>; kill -TERM <pid>"
 ```
 
-Verify with `ps -p <pid>` and `nvidia-smi`. If the leader is gone but children
-remain, check `pgrep -P <pid>` before declaring it stopped. A job launched
+Verify with `ps -p <pid>` and `nvidia-smi`. If the leader is gone but
+`process_group` is true, inspect the group with
+`ps -o pid,ppid,pgid,args -g <pgid>` before declaring it stopped. A job launched
 without `setsid` has no group to clean up, so grandchildren may survive; prefer
-`setsid`. Ask before killing anything that is not yours.
+`setsid`. `job_status.sh` waits `RGPU_STOP_GRACE` seconds (default 2) before
+sending KILL. Ask before killing anything that is not yours.
 
 Or use the example helper:
 
@@ -488,8 +498,9 @@ ssh <alias> 'cd <remote_root>/<project>/source && \
     "$pid" > ../.rgpu/jobs/data-<name>.json'
 ```
 
-Download jobs follow the same metadata contract. Add `pgid`, `process_group`
-and `script` if you want `job_status.sh --stop` to manage one.
+This download recipe is a minimal, unmanaged example: it writes only `job`,
+`pid` and `log`. Add `pgid`, `process_group` and `script` (and start it with
+`setsid`) if you want `job_status.sh --stop` to manage it.
 
 Check disk first:
 

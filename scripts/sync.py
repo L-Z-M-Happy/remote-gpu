@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 STATE_DIR = ".rgpu"
@@ -153,7 +154,8 @@ def load_patterns(project: Path, extra: list[str]) -> list[str]:
     return patterns
 
 
-def match_parts(path: list[str], pattern: list[str]) -> bool:
+@lru_cache(maxsize=None)
+def match_parts(path: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
     """Match path segments against pattern segments.
 
     ``*`` stays inside one segment; ``**`` matches any number of segments.
@@ -187,8 +189,8 @@ def matches(rel: str, pattern: str) -> bool:
     if not pattern:
         return False
 
-    parts = [part for part in rel.split("/") if part]
-    wanted = [part for part in pattern.split("/") if part]
+    parts = tuple(part for part in rel.split("/") if part)
+    wanted = tuple(part for part in pattern.split("/") if part)
 
     if directory:
         # A directory pattern matches a path prefix: "outputs/" matches

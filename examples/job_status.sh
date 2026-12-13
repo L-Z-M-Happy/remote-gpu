@@ -123,10 +123,10 @@ print(
     data.get("started_at", ""),
     data.get("script", ""),
     data.get("pgid", ""),
-    "1" if data.get("process_group") else "0",
+    "1" if data.get("process_group") is True else "0",
     sep="\x1f",
 )
-' "$META_JSON"
+' "$META_JSON" | tr -d '\r'
 )
 
 if ! [[ "$PID" =~ ^[0-9]+$ ]]; then
@@ -145,6 +145,21 @@ fi
 
 q() {
   printf '%q' "$1"
+}
+
+kill_group() {
+  local pgid="$1"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "kill -TERM -$pgid 2>/dev/null || true"
+  sleep "$GRACE"
+  if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "kill -0 -$pgid 2>/dev/null"; then
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -KILL -$pgid 2>/dev/null || true"
+    sleep 1
+  fi
+  ! ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "kill -0 -$pgid 2>/dev/null"
 }
 
 if [[ "$STOP" -eq 1 ]]; then
@@ -168,8 +183,18 @@ if [[ "$STOP" -eq 1 ]]; then
     if [[ "$PROCESS_GROUP" == "1" ]] && \
       ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
         "kill -0 -$PGID 2>/dev/null"; then
-      echo "WARNING: leader $PID is gone but process group $PGID is alive" >&2
-      exit 1
+      if [[ "$FORCE" -ne 1 ]]; then
+        echo "WARNING: leader $PID is gone but process group $PGID is alive" >&2
+        echo "Pass --force to kill the orphaned group" >&2
+        exit 1
+      fi
+      echo "stopping orphaned process group $PGID on $HOST"
+      if ! kill_group "$PGID"; then
+        echo "WARNING: process group $PGID still has processes" >&2
+        exit 1
+      fi
+      echo "stopped"
+      exit 0
     fi
     echo "not running: $NAME (pid $PID)"
     exit 0
@@ -193,19 +218,26 @@ if [[ "$STOP" -eq 1 ]]; then
     exit 1
   fi
 
+  if [[ "$PROCESS_GROUP" == "1" ]]; then
+    ACTUAL_PGID="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "ps -o pgid= -p $(q "$PID") 2>/dev/null | tr -d ' '")" || true
+    if [[ -z "$ACTUAL_PGID" ]]; then
+      echo "not running: $NAME (pid $PID)"
+      exit 0
+    fi
+    if [[ "$ACTUAL_PGID" != "$PGID" ]]; then
+      echo "WARNING: pid $PID is in process group $ACTUAL_PGID, metadata says $PGID" >&2
+      if [[ "$FORCE" -ne 1 ]]; then
+        echo "Refusing to stop; pass --force to kill the actual group" >&2
+        exit 1
+      fi
+      PGID="$ACTUAL_PGID"
+    fi
+  fi
+
   echo "stopping $NAME (pid $PID) on $HOST"
   if [[ "$PROCESS_GROUP" == "1" ]]; then
-    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-      "kill -TERM -$PGID 2>/dev/null || true"
-    sleep "$GRACE"
-    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-      "kill -0 -$PGID 2>/dev/null"; then
-      ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-        "kill -KILL -$PGID 2>/dev/null || true"
-      sleep 1
-    fi
-    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-      "kill -0 -$PGID 2>/dev/null"; then
+    if ! kill_group "$PGID"; then
       echo "WARNING: process group $PGID still has processes" >&2
       exit 1
     fi

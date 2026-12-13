@@ -9,8 +9,9 @@
 # The script:
 #   - reads .rgpu/config.json when --host/--root are omitted;
 #   - picks the GPU with the most free memory by default;
-#   - starts nohup on the remote host;
-#   - writes .rgpu/jobs/<name>.json with pid, log, gpu and started_at.
+#   - starts setsid nohup on the remote host (falls back to nohup);
+#   - writes .rgpu/jobs/<name>.json with pid, pgid, process_group,
+#     script, log, gpu and started_at.
 set -uo pipefail
 
 HOST=""
@@ -111,21 +112,38 @@ q() {
   printf '%q' "$1"
 }
 
+# Sequential duplicate check; this is not a concurrency lock.
 EXISTING="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
   "cat $(q "$REMOTE_META") 2>/dev/null || true" 2>/dev/null)" || true
 if [[ -n "${EXISTING//[[:space:]]/}" ]]; then
-  OLD_PID="$(printf '%s' "$EXISTING" | "$PY" -c '
+  IFS=$'\x1f' read -r OLD_PID OLD_PGID OLD_GROUP < <(
+    printf '%s' "$EXISTING" | "$PY" -c '
 import json
 import sys
 try:
-    print(json.load(sys.stdin).get("pid", ""))
+    data = json.load(sys.stdin)
 except Exception:
-    print("")
-' 2>/dev/null || true)"
+    data = {}
+print(
+    data.get("pid", ""),
+    data.get("pgid", ""),
+    "1" if data.get("process_group") is True else "0",
+    sep="\x1f",
+)
+' 2>/dev/null | tr -d '\r' || true
+  )
+  OLD_ALIVE=0
   if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && \
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 $(q "$OLD_PID") 2>/dev/null"; then
-    echo "ERROR: job $NAME is already running (pid $OLD_PID)" >&2
+    OLD_ALIVE=1
+  elif [[ "$OLD_GROUP" == "1" ]] && [[ "$OLD_PGID" =~ ^[0-9]+$ ]] && \
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -0 -$OLD_PGID 2>/dev/null"; then
+    OLD_ALIVE=1
+  fi
+  if [[ "$OLD_ALIVE" -eq 1 ]]; then
+    echo "ERROR: job $NAME is still running (pid ${OLD_PID:-?}, pgid ${OLD_PGID:-?})" >&2
     echo "       stop it first, or use a different --name" >&2
     exit 1
   fi

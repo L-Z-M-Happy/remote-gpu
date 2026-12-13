@@ -57,6 +57,12 @@ class ExcludeTest(unittest.TestCase):
         self.assertTrue(sync.matches("config.json", "/config.json"))
         self.assertFalse(sync.matches("sub/config.json", "/config.json"))
 
+    def test_double_star(self) -> None:
+        self.assertTrue(sync.matches("a/b/c.py", "a/**/*.py"))
+        self.assertTrue(sync.matches("a/c.py", "a/**/*.py"))
+        self.assertTrue(sync.matches("a/b/c.py", "a/**"))
+        self.assertTrue(sync.matches("x/y/cache/z", "**/cache/"))
+
 
 class ValidationTest(unittest.TestCase):
     def test_host(self) -> None:
