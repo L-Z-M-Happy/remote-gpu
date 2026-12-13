@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Sync a local project into <remote>/<project>/source with deletions.
+
+This is the only script in the skill. It deliberately does one thing:
+
+- create the remote project directories and marker;
+- upload non-excluded files with tar over SSH;
+- delete files under source/ that no longer exist locally;
+- never touch data/, logs/, outputs/ or other project-defined directories.
+
+No daemon, no scheduler, no host registry, no third-party packages.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import posixpath
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+STATE_DIR = ".rgpu"
+DEFAULT_EXCLUDES = [
+    "/.git/",
+    "/.rgpu/",
+    "/data/",
+    "/logs/",
+    "__pycache__/",
+    "*.pyc",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ipynb_checkpoints/",
+    ".venv/",
+    "venv/",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+]
+
+
+class SyncError(RuntimeError):
+    pass
+
+
+def quote(value: str) -> str:
+    return shlex.quote(str(value))
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except Exception as exc:
+        raise SyncError(f"{path} is not valid JSON: {exc}")
+
+
+def ssh(host: str, command: str, input_bytes: bytes | None = None, timeout: int = 3600):
+    return subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            host,
+            command,
+        ],
+        input=input_bytes,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def remote_text(host: str, command: str, timeout: int = 60) -> str:
+    proc = ssh(host, command, timeout=timeout)
+    if proc.returncode != 0:
+        raise SyncError(
+            (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        )
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def load_patterns(project: Path, extra: list[str]) -> list[str]:
+    patterns = list(DEFAULT_EXCLUDES)
+    ignore = project / ".rgpuignore"
+    if ignore.exists():
+        for raw in ignore.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("!"):
+                raise SyncError(
+                    "negation (!) is not supported in .rgpuignore; "
+                    "list only paths to exclude"
+                )
+            patterns.append(line)
+    patterns.extend(extra)
+    return patterns
+
+
+def matches(rel: str, pattern: str) -> bool:
+    rel = rel.replace("\\", "/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    pattern = pattern.replace("\\", "/")
+    if pattern.startswith("/"):
+        pattern = pattern[1:]
+        anchored = True
+    else:
+        anchored = False
+    directory = pattern.endswith("/")
+    pattern = pattern.rstrip("/")
+    if not pattern:
+        return False
+
+    if anchored or "/" in pattern:
+        if directory:
+            return rel == pattern or rel.startswith(pattern + "/")
+        return fnmatch.fnmatchcase(rel, pattern)
+    # A slashless pattern matches a basename at any depth.
+    parts = rel.split("/")
+    return any(fnmatch.fnmatchcase(part, pattern) for part in parts)
+
+
+def excluded(rel: str, patterns: list[str]) -> bool:
+    rel = rel.replace("\\", "/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    return any(matches(rel, pattern) for pattern in patterns)
+
+
+def collect_files(project: Path, patterns: list[str]) -> list[str]:
+    files: list[str] = []
+    for root, dirs, names in os.walk(project, followlinks=False):
+        root_path = Path(root)
+        rel_root = root_path.relative_to(project).as_posix()
+        keep = []
+        for name in sorted(dirs):
+            rel = name if rel_root == "." else f"{rel_root}/{name}"
+            if not excluded(rel, patterns):
+                keep.append(name)
+        dirs[:] = keep
+        for name in sorted(names):
+            rel = name if rel_root == "." else f"{rel_root}/{name}"
+            if excluded(rel, patterns):
+                continue
+            path = root_path / name
+            if path.is_symlink():
+                print(f"skip symlink: {rel}", file=sys.stderr)
+                continue
+            if path.is_file():
+                files.append(rel)
+    return files
+
+
+def marker_path(remote_dir: str) -> str:
+    return posixpath.join(remote_dir, ".rgpu-remote.json")
+
+
+def ensure_remote(
+    host: str, remote_dir: str, project: Path, adopt: bool, dry_run: bool = False
+) -> None:
+    marker = marker_path(remote_dir)
+    text = remote_text(host, f"cat {quote(marker)} 2>/dev/null || true").strip()
+    expected = {
+        "project": project.name,
+        "local_root": str(project),
+    }
+    if text:
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise SyncError(f"remote marker is not valid JSON: {exc}")
+        if not isinstance(data, dict):
+            raise SyncError("remote marker is not an object")
+        if data.get("project") != project.name:
+            raise SyncError(
+                f"remote folder belongs to project {data.get('project')!r}, "
+                f"not {project.name!r}"
+            )
+        if data.get("local_root") != str(project) and not adopt:
+            raise SyncError(
+                f"remote folder was created from {data.get('local_root')!r}; "
+                "pass --adopt if you moved this project"
+            )
+    else:
+        probe = remote_text(
+            host,
+            f"test -d {quote(remote_dir)} && "
+            f"find {quote(remote_dir)} -mindepth 1 -maxdepth 1 -print -quit "
+            "|| true",
+        ).strip()
+        if probe and not adopt:
+            raise SyncError(
+                f"{remote_dir} is not empty and has no marker; "
+                "pass --adopt only after confirming it is yours"
+            )
+
+    if dry_run:
+        print("remote: would create/update directories and marker")
+        return
+
+    command = (
+        f"mkdir -p {quote(remote_dir)} "
+        f"{quote(posixpath.join(remote_dir, 'source'))} "
+        f"{quote(posixpath.join(remote_dir, 'data'))} "
+        f"{quote(posixpath.join(remote_dir, 'logs'))} "
+        f"{quote(posixpath.join(remote_dir, '.rgpu', 'jobs'))}"
+    )
+    proc = ssh(host, command, timeout=60)
+    if proc.returncode != 0:
+        raise SyncError(
+            "cannot create remote directories: "
+            + (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        )
+
+    if not text or adopt:
+        payload = dict(expected)
+        payload["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        body = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
+        proc = ssh(host, f"cat > {quote(marker)}", input_bytes=body, timeout=30)
+        if proc.returncode != 0:
+            raise SyncError(
+                "cannot write remote marker: "
+                + (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+            )
+
+
+def push_tar(
+    host: str,
+    project: Path,
+    remote_dir: str,
+    files: list[str],
+    timeout: int,
+) -> None:
+    if not files:
+        return
+    tar = "tar"
+    fd, list_name = tempfile.mkstemp(prefix="rgpu-files-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(files) + "\n")
+        local = subprocess.Popen(
+            [tar, "-czf", "-", "-C", str(project), "-T", list_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        remote_cmd = (
+            f"umask 022 && tar -xzf - --no-same-owner "
+            f"--no-same-permissions -C {quote(posixpath.join(remote_dir, 'source'))}"
+        )
+        remote = subprocess.Popen(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_cmd],
+            stdin=local.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert local.stdout is not None
+        local.stdout.close()
+        err_chunks: list[bytes] = []
+
+        def drain() -> None:
+            assert local.stderr is not None
+            try:
+                for chunk in iter(lambda: local.stderr.read(65536), b""):
+                    err_chunks.append(chunk)
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=drain, daemon=True)
+        thread.start()
+        try:
+            remote_out, _ = remote.communicate(timeout=timeout)
+            local.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            local.kill()
+            remote.kill()
+            raise SyncError(f"sync timed out after {timeout}s")
+        finally:
+            thread.join(timeout=5)
+        local_err = b"".join(err_chunks)[-4000:]
+        if local.returncode != 0:
+            raise SyncError(
+                "local tar failed: " + local_err.decode("utf-8", "replace").strip()
+            )
+        if remote.returncode != 0:
+            raise SyncError(
+                "remote extraction failed: "
+                + remote_out.decode("utf-8", "replace").strip()
+            )
+    finally:
+        try:
+            os.unlink(list_name)
+        except OSError:
+            pass
+
+
+def remote_files(host: str, remote_dir: str, patterns: list[str]) -> list[str]:
+    text = remote_text(
+        host,
+        f"cd {quote(posixpath.join(remote_dir, 'source'))} 2>/dev/null "
+        "&& find . -type f -print 2>/dev/null || true",
+    )
+    result = []
+    for line in text.splitlines():
+        rel = line.strip()
+        if not rel.startswith("./"):
+            continue
+        rel = rel[2:]
+        if rel and not excluded(rel, patterns):
+            result.append(rel)
+    return result
+
+
+def delete_remote(host: str, remote_dir: str, paths: list[str]) -> None:
+    if not paths:
+        return
+    payload = b"\0".join(path.encode("utf-8") for path in paths) + b"\0"
+    command = (
+        f"cd {quote(posixpath.join(remote_dir, 'source'))} && "
+        "xargs -0 rm -f --"
+    )
+    proc = ssh(host, command, input_bytes=payload, timeout=120)
+    if proc.returncode != 0:
+        raise SyncError(
+            "remote delete failed: "
+            + (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sync.py",
+        description="Sync local code into <remote>/<project>/source with deletions.",
+    )
+    parser.add_argument("--project", default=".", help="local project root")
+    parser.add_argument("--host", help="SSH alias or user@host")
+    parser.add_argument("--remote-root", help="remote root, e.g. /data/work")
+    parser.add_argument("--exclude", action="append", default=[], help="extra exclude pattern")
+    parser.add_argument("--dry-run", action="store_true", help="show what would change")
+    parser.add_argument("--no-delete", action="store_true", help="do not delete remote files")
+    parser.add_argument("--adopt", action="store_true", help="adopt a non-empty remote dir")
+    parser.add_argument("--timeout", type=int, default=3600)
+    args = parser.parse_args(argv)
+
+    project = Path(args.project).resolve()
+    if not project.is_dir():
+        raise SyncError(f"project is not a directory: {project}")
+    config = read_json(project / STATE_DIR / "config.json", {})
+    if not isinstance(config, dict):
+        config = {}
+    host = args.host or config.get("host") or ""
+    remote_root = args.remote_root or config.get("remote_root") or ""
+    if not host:
+        raise SyncError("no host; pass --host <alias> or write .rgpu/config.json")
+    if not remote_root or not remote_root.startswith("/"):
+        raise SyncError(
+            "no absolute remote root; pass --remote-root /path or write .rgpu/config.json"
+        )
+
+    remote_dir = posixpath.join(remote_root.rstrip("/"), project.name)
+    patterns = load_patterns(project, args.exclude)
+    files = collect_files(project, patterns)
+
+    ensure_remote(host, remote_dir, project, args.adopt, dry_run=args.dry_run)
+    remote = remote_files(host, remote_dir, patterns)
+    local_set = set(files)
+    stale = sorted(set(remote) - local_set)
+
+    print(f"host: {host}")
+    print(f"remote: {remote_dir}")
+    print(f"upload: {len(files)} files")
+    print(f"delete: {len(stale)} files" + (" (disabled)" if args.no_delete else ""))
+    if args.dry_run:
+        for rel in files[:20]:
+            print(f"  + {rel}")
+        for rel in stale[:20]:
+            print(f"  - {rel}")
+        print("dry-run: no changes made")
+        return 0
+
+    push_tar(host, project, remote_dir, files, args.timeout)
+    if not args.no_delete:
+        delete_remote(host, remote_dir, stale)
+    print("sync: ok")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SyncError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    except subprocess.TimeoutExpired as exc:
+        print(f"ERROR: timed out: {exc}", file=sys.stderr)
+        raise SystemExit(124)
+    except KeyboardInterrupt:
+        raise SystemExit(130)
