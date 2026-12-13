@@ -2,7 +2,8 @@
 
 A portable Agent Skill for keeping code local while running GPU jobs and dataset
 downloads on a remote Linux server. The full project introduction, install
-options and architecture are in the [repository README](../../README.md).
+options and architecture are in the
+[repository README](https://github.com/L-Z-M-Happy/remote-gpu#readme).
 
 ## What it gives an agent
 
@@ -86,4 +87,5 @@ python $R host add --alias <alias> --hostname <host> --port 22 `
 
 ## License
 
-MIT. See [LICENSE](../../LICENSE).
+MIT. See the
+[LICENSE](https://github.com/L-Z-M-Happy/remote-gpu/blob/main/LICENSE).
