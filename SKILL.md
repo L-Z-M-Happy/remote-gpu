@@ -61,6 +61,20 @@ stops the process group; use `--force` only when you are sure.
    the conda environments (or ask about installing Miniconda) and let the user
    choose. Do not default to `base` or `myenv`.
 
+## Paths
+
+- **Local project root:** the current working directory by default, or
+  `--project <path>`. There is no fixed `D:\work\...` requirement. If the
+  conversation directory is not the project, ask which folder is the project
+  root and pass `--project`.
+- **Remote root:** chosen by the user with `--remote-root <path>` or
+  `"remote_root"` in `.rgpu/config.json`. There is no default remote path.
+- **Remote project folder:** `<remote_root>/<local_project_name>/`, where
+  `<local_project_name>` is the folder name of the local project root.
+
+`gpu2`, `/data/work`, `D:\work\...`, and `/root/lzm_workspace/...` in examples
+are placeholders; replace them with the user's host and paths.
+
 ## Remote layout
 
 These top-level entries are fixed:
@@ -204,7 +218,9 @@ cat > .rgpu/config.json <<'EOF'
 EOF
 ```
 
-This is read by `scripts/sync.py`; command-line flags override it.
+`gpu2` and `/data/work` are examples. Use the user's SSH alias and the remote
+root the user chooses. This file is read by `scripts/sync.py`; command-line
+flags override it.
 
 ## 2. Sync code
 

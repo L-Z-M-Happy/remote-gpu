@@ -80,6 +80,10 @@ ssh -o BatchMode=yes gpu2 true
 
 ### 2. Point the project at the server
 
+The local side is the current project directory (or `--project <path>`). The
+remote side is the `remote_root` the user chooses; `gpu2` and `/data/work` are
+examples.
+
 ```bash
 mkdir -p .rgpu
 cat > .rgpu/config.json <<'EOF'
