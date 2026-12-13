@@ -125,8 +125,14 @@ The agent reads `SKILL.md` and executes normal SSH commands:
 python -m unittest discover -s tests
 ```
 
-The shell syntax check runs when `bash` is available (Git Bash on Windows); it
-is skipped otherwise.
+- `tests/test_skill.py` — sync validation, exclude rules, marker/adopt, dry-run.
+- `tests/test_helpers.py` — helper execution against `tests/fake_ssh.py`:
+  CRLF metadata, PGID mismatch, orphan groups, duplicate jobs, launch.
+- `tests/test_sync_e2e.py` — real filesystem plus fake ssh: deletion
+  propagation, dry-run, file↔directory changes.
+
+The helper tests need Git Bash on Windows and are skipped when no usable bash
+is found. `tests/fake_ssh.py` is a test double, not part of the skill.
 
 ## License
 

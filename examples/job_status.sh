@@ -9,6 +9,9 @@
 # Reads .rgpu/jobs/<name>.json on the remote host.
 set -uo pipefail
 
+# Test hooks; defaults keep normal ssh/python behavior.
+SSH="${RGPU_SSH:-ssh}"
+
 HOST=""
 ROOT=""
 NAME=""
@@ -63,14 +66,16 @@ check_host() {
   fi
 }
 
-PY=""
-if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
-  PY=python3
-elif command -v python >/dev/null 2>&1; then
-  PY=python
-else
-  echo "ERROR: python is required" >&2
-  exit 1
+PY="${RGPU_PYTHON:-}"
+if [[ -z "$PY" ]]; then
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
+    PY=python3
+  elif command -v python >/dev/null 2>&1; then
+    PY=python
+  else
+    echo "ERROR: python is required" >&2
+    exit 1
+  fi
 fi
 
 PROJECT="$(cd "$PROJECT" && pwd)" || exit 1
@@ -101,7 +106,7 @@ REMOTE_DIR="$ROOT/$PROJECT_NAME"
 REMOTE_SOURCE="$REMOTE_DIR/source"
 REMOTE_META="$REMOTE_DIR/.rgpu/jobs/$NAME.json"
 
-META_JSON="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+META_JSON="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
   "cat $(printf '%q' "$REMOTE_META")" 2>/dev/null)" || true
 if [[ -z "${META_JSON//[[:space:]]/}" ]]; then
   echo "ERROR: no metadata at $HOST:$REMOTE_META" >&2
@@ -149,16 +154,16 @@ q() {
 
 kill_group() {
   local pgid="$1"
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "kill -TERM -$pgid 2>/dev/null || true"
   sleep "$GRACE"
-  if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  if "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "kill -0 -$pgid 2>/dev/null"; then
-    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -KILL -$pgid 2>/dev/null || true"
     sleep 1
   fi
-  ! ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  ! "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "kill -0 -$pgid 2>/dev/null"
 }
 
@@ -174,14 +179,14 @@ if [[ "$STOP" -eq 1 ]]; then
     fi
   fi
 
-  ARGS="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  ARGS="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "ps -p $(q "$PID") -o args= 2>/dev/null || true")" || {
     echo "ERROR: cannot inspect pid $PID on $HOST" >&2
     exit 1
   }
   if [[ -z "${ARGS//[[:space:]]/}" ]]; then
     if [[ "$PROCESS_GROUP" == "1" ]] && \
-      ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
         "kill -0 -$PGID 2>/dev/null"; then
       if [[ "$FORCE" -ne 1 ]]; then
         echo "WARNING: leader $PID is gone but process group $PGID is alive" >&2
@@ -219,7 +224,7 @@ if [[ "$STOP" -eq 1 ]]; then
   fi
 
   if [[ "$PROCESS_GROUP" == "1" ]]; then
-    ACTUAL_PGID="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    ACTUAL_PGID="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "ps -o pgid= -p $(q "$PID") 2>/dev/null | tr -d ' '")" || true
     if [[ -z "$ACTUAL_PGID" ]]; then
       echo "not running: $NAME (pid $PID)"
@@ -242,16 +247,16 @@ if [[ "$STOP" -eq 1 ]]; then
       exit 1
     fi
   else
-    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "pkill -TERM -P $(q "$PID") 2>/dev/null || true; kill -TERM $(q "$PID") 2>/dev/null || true"
     sleep "$GRACE"
-    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    if "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 $(q "$PID") 2>/dev/null"; then
-      ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
         "kill -KILL $(q "$PID") 2>/dev/null || true"
       sleep 1
     fi
-    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    if "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 $(q "$PID") 2>/dev/null"; then
       echo "WARNING: pid $PID still exists; check children/GPU" >&2
       exit 1
@@ -271,13 +276,13 @@ if [[ -n "$SCRIPT" ]]; then
 fi
 
 if [[ "$LOGS_ONLY" -eq 0 ]]; then
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "ps -p $(q "$PID") -o pid,etime,cmd || echo not-running"
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "nvidia-smi --query-gpu=index,memory.free,utilization.gpu --format=csv,noheader,nounits 2>/dev/null || true"
 fi
 
 echo "--- log tail ---"
-ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+"$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
   "tail -n $TAIL $(q "$LOG_PATH") 2>/dev/null || echo 'log missing'"
 

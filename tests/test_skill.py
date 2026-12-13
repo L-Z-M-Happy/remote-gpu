@@ -5,7 +5,6 @@ import importlib.util
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +12,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+from _bash import find_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 SYNC_PATH = ROOT / "scripts" / "sync.py"
@@ -114,6 +115,26 @@ class RemoteTest(unittest.TestCase):
             sync.delete_remote("gpu2", "/data/work/proj", ["a b", "old.py"])
         payload = call.call_args.kwargs["input_bytes"]
         self.assertEqual(payload, b"a b\0old.py\0")
+
+    def test_delete_remote_recursive_command(self) -> None:
+        with mock.patch.object(sync, "ssh", return_value=fake_proc()) as call:
+            sync.delete_remote("gpu2", "/data/work/proj", ["thing"], recursive=True)
+        self.assertIn("rm -rf --", call.call_args.args[1])
+
+
+class ConflictTest(unittest.TestCase):
+    def test_file_to_directory(self) -> None:
+        self.assertEqual(
+            sync.conflict_roots(["thing"], ["thing/child.txt"]), ["thing"]
+        )
+
+    def test_directory_to_file(self) -> None:
+        self.assertEqual(
+            sync.conflict_roots(["thing/child.txt"], ["thing"]), ["thing"]
+        )
+
+    def test_unrelated(self) -> None:
+        self.assertEqual(sync.conflict_roots(["old.py"], ["new.py"]), [])
 
 
 class EnsureRemoteTest(unittest.TestCase):
@@ -233,11 +254,9 @@ class MainTest(unittest.TestCase):
 
 class ShellTest(unittest.TestCase):
     def test_shell_syntax(self) -> None:
-        bash = shutil.which("bash")
+        bash = find_bash()
         if not bash:
-            self.skipTest("bash not found")
-        if os.name == "nt" and "git" not in bash.lower():
-            self.skipTest(f"non-Git bash on Windows: {bash}")
+            self.skipTest("Git Bash not found")
         for script in sorted((ROOT / "examples").glob("*.sh")):
             proc = subprocess.run(
                 [bash, "-n", str(script)],

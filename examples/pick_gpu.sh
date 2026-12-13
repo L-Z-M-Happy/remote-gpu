@@ -8,6 +8,9 @@
 # Prints one index, or "none" when nvidia-smi is unavailable.
 set -uo pipefail
 
+# Test hooks; defaults keep normal ssh/python behavior.
+SSH="${RGPU_SSH:-ssh}"
+
 HOST=""
 MIN_FREE=0
 PROJECT="."
@@ -38,14 +41,16 @@ check_host() {
   fi
 }
 
-PY=""
-if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
-  PY=python3
-elif command -v python >/dev/null 2>&1; then
-  PY=python
-else
-  echo "ERROR: python is required" >&2
-  exit 1
+PY="${RGPU_PYTHON:-}"
+if [[ -z "$PY" ]]; then
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
+    PY=python3
+  elif command -v python >/dev/null 2>&1; then
+    PY=python
+  else
+    echo "ERROR: python is required" >&2
+    exit 1
+  fi
 fi
 
 config_value() {
@@ -71,7 +76,7 @@ fi
 check_host "$HOST"
 
 OUT="$(
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     'command -v nvidia-smi >/dev/null 2>&1 && \
      nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits || true' \
     2>&1

@@ -103,10 +103,18 @@ def read_json(path: Path, default):
         raise SyncError(f"{path} is not valid JSON: {exc}")
 
 
+def ssh_command() -> list[str]:
+    """Return the ssh argv prefix; RGPU_SSH_ARGV is a test hook."""
+    override = os.environ.get("RGPU_SSH_ARGV")
+    if override:
+        return json.loads(override)
+    return ["ssh"]
+
+
 def ssh(host: str, command: str, input_bytes: bytes | None = None, timeout: int = 3600):
     return subprocess.run(
         [
-            "ssh",
+            *ssh_command(),
             "-o",
             "BatchMode=yes",
             "-o",
@@ -364,7 +372,7 @@ def push_tar(
             f"--no-same-permissions -C {quote(posixpath.join(remote_dir, 'source'))}"
         )
         remote = subprocess.Popen(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_cmd],
+            [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_cmd],
             stdin=local.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -392,6 +400,8 @@ def push_tar(
             raise SyncError(f"sync timed out after {timeout}s")
         finally:
             thread.join(timeout=5)
+            if local.stderr is not None:
+                local.stderr.close()
         local_err = b"".join(err_chunks)[-4000:]
         # A broken pipe usually means the remote side died first, so report
         # the remote error before the local tar error.
@@ -439,13 +449,43 @@ def remote_files(host: str, remote_dir: str, patterns: list[str]) -> list[str]:
     return result
 
 
-def delete_remote(host: str, remote_dir: str, paths: list[str]) -> None:
+def conflict_roots(stale: list[str], incoming: list[str]) -> list[str]:
+    """Return stale paths that must be removed before upload.
+
+    A file and a directory cannot occupy the same path. When a local file
+    becomes a directory (or the reverse), the old remote entry must go before
+    tar extracts the new one.
+    """
+    incoming_set = set(incoming)
+    roots: set[str] = set()
+    for path in stale:
+        prefix = path + "/"
+        if any(item.startswith(prefix) for item in incoming_set):
+            roots.add(path)
+            continue
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            ancestor = "/".join(parts[:index])
+            if ancestor in incoming_set:
+                roots.add(ancestor)
+                break
+    ordered: list[str] = []
+    for root in sorted(roots):
+        if not any(root == other or root.startswith(other + "/") for other in ordered):
+            ordered.append(root)
+    return ordered
+
+
+def delete_remote(
+    host: str, remote_dir: str, paths: list[str], recursive: bool = False
+) -> None:
     if not paths:
         return
     payload = b"\0".join(path.encode("utf-8") for path in paths) + b"\0"
+    flag = "-rf" if recursive else "-f"
     command = (
         f"cd {quote(posixpath.join(remote_dir, 'source'))} && "
-        "xargs -0 rm -f --"
+        f"xargs -0 rm {flag} --"
     )
     proc = ssh(host, command, input_bytes=payload, timeout=120)
     if proc.returncode != 0:
@@ -503,27 +543,46 @@ def main(argv: list[str] | None = None) -> int:
     remote = remote_files(host, remote_dir, patterns)
     local_set = set(files)
     stale = sorted(set(remote) - local_set)
+    conflicts = conflict_roots(stale, files)
+    remaining = [
+        path
+        for path in stale
+        if not any(path == root or path.startswith(root + "/") for root in conflicts)
+    ]
 
     print(f"host: {host}")
     print(f"remote: {remote_dir}")
     print(f"upload: {len(files)} files")
     print(f"delete: {len(stale)} files" + (" (disabled)" if args.no_delete else ""))
+    if conflicts:
+        print(f"replace: {len(conflicts)} paths")
     if args.dry_run:
         print("dry-run: upload is a full snapshot, not a diff")
         for rel in files[:20]:
             print(f"  + {rel}")
         if len(files) > 20:
             print(f"  ... {len(files) - 20} more")
-        for rel in stale[:20]:
+        for rel in conflicts[:20]:
+            print(f"  ! {rel}")
+        if len(conflicts) > 20:
+            print(f"  ... {len(conflicts) - 20} more")
+        for rel in remaining[:20]:
             print(f"  - {rel}")
-        if len(stale) > 20:
-            print(f"  ... {len(stale) - 20} more")
+        if len(remaining) > 20:
+            print(f"  ... {len(remaining) - 20} more")
         print("dry-run: no changes made")
         return 0
 
+    if conflicts and args.no_delete:
+        print(
+            "warning: type changes need deletion; --no-delete may fail",
+            file=sys.stderr,
+        )
+    if conflicts and not args.no_delete:
+        delete_remote(host, remote_dir, conflicts, recursive=True)
     push_tar(host, project, remote_dir, files, args.timeout)
     if not args.no_delete:
-        delete_remote(host, remote_dir, stale)
+        delete_remote(host, remote_dir, remaining)
     print("sync: ok")
     return 0
 

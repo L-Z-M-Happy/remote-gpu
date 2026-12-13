@@ -14,6 +14,9 @@
 #     script, log, gpu and started_at.
 set -uo pipefail
 
+# Test hooks; defaults keep normal ssh/python behavior.
+SSH="${RGPU_SSH:-ssh}"
+
 HOST=""
 ROOT=""
 NAME=""
@@ -58,14 +61,16 @@ if ! [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PY=""
-if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
-  PY=python3
-elif command -v python >/dev/null 2>&1; then
-  PY=python
-else
-  echo "ERROR: python is required" >&2
-  exit 1
+PY="${RGPU_PYTHON:-}"
+if [[ -z "$PY" ]]; then
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
+    PY=python3
+  elif command -v python >/dev/null 2>&1; then
+    PY=python
+  else
+    echo "ERROR: python is required" >&2
+    exit 1
+  fi
 fi
 
 PROJECT="$(cd "$PROJECT" && pwd)" || exit 1
@@ -113,7 +118,7 @@ q() {
 }
 
 # Sequential duplicate check; this is not a concurrency lock.
-EXISTING="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+EXISTING="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
   "cat $(q "$REMOTE_META") 2>/dev/null || true" 2>/dev/null)" || true
 if [[ -n "${EXISTING//[[:space:]]/}" ]]; then
   IFS=$'\x1f' read -r OLD_PID OLD_PGID OLD_GROUP < <(
@@ -134,11 +139,11 @@ print(
   )
   OLD_ALIVE=0
   if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && \
-    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 $(q "$OLD_PID") 2>/dev/null"; then
     OLD_ALIVE=1
   elif [[ "$OLD_GROUP" == "1" ]] && [[ "$OLD_PGID" =~ ^[0-9]+$ ]] && \
-    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 -$OLD_PGID 2>/dev/null"; then
     OLD_ALIVE=1
   fi
@@ -191,7 +196,7 @@ printf 'SETSID=%s\\n' "\$setsid_used"
 EOF
 )"
 
-OUT="$(printf '%s\n' "$REMOTE_SCRIPT" | ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" "bash -s" 2>&1)"
+OUT="$(printf '%s\n' "$REMOTE_SCRIPT" | "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" "bash -s" 2>&1)"
 PID="$(printf '%s\n' "$OUT" | sed -n 's/^PID=//p' | tail -n1 | tr -d '\r')"
 PGID="$(printf '%s\n' "$OUT" | sed -n 's/^PGID=//p' | tail -n1 | tr -d '\r')"
 SETSID="$(printf '%s\n' "$OUT" | sed -n 's/^SETSID=//p' | tail -n1 | tr -d '\r')"
@@ -204,10 +209,10 @@ fi
 [[ "$SETSID" == "1" ]] || SETSID=0
 
 sleep 1
-if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+if ! "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
   "kill -0 $(q "$PID") 2>/dev/null"; then
   echo "ERROR: job is not running after 1s (pid $PID)" >&2
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "tail -n 40 $(q "$LOG_PATH") 2>/dev/null || true" >&2
   exit 1
 fi
@@ -229,7 +234,7 @@ print(json.dumps({
 PY
 )"
 
-if ! printf '%s\n' "$META" | ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+if ! printf '%s\n' "$META" | "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
   "mkdir -p $(q "$REMOTE_DIR/.rgpu/jobs") && \
    cat > $(q "$REMOTE_META.tmp") && mv $(q "$REMOTE_META.tmp") $(q "$REMOTE_META")"; then
   echo "ERROR: job started but metadata could not be written" >&2
