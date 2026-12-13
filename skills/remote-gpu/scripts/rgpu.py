@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 """rgpu - keep code local, run GPU work on a remote Linux server.
 
-The CLI is intentionally small. It talks to a per-project daemon that owns one
-ssh connection, so `cd`, exports and conda environments persist across calls.
+Execution model: every command is a short SSH call. Long work is handed to a
+remote scheduler (tmux, Slurm sbatch, or a Kubernetes Job). There is no local
+daemon and no persistent remote shell.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import os
 import posixpath
 import re
 import shlex
-import socket
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import rgpu_bootstrap as bootstrap
 import rgpu_core as core
+import rgpu_sched as sched
 import rgpu_sync as sync
 
 
@@ -33,292 +37,23 @@ def project_path(args) -> Path:
     return Path(getattr(args, "project", ".")).resolve()
 
 
-def load(args) -> tuple[Path, dict, dict]:
+def load(args, create: bool = False) -> tuple[Path, dict, dict]:
     project = project_path(args)
     config = core.load_config(project)
     core.validate_config(config)
-    paths = core.ensure_state_dir(project)
+    paths = core.ensure_state_dir(project) if create else core.state_paths(project)
     paths["project"] = project
     return project, config, paths
 
 
-def read_session(paths: dict) -> dict | None:
-    data = core.read_json(paths["session"], {})
-    return data if isinstance(data, dict) and data.get("port") else None
-
-
-def ping_session(data: dict, timeout: float = 2.0) -> bool:
-    try:
-        with socket.create_connection(
-            ("127.0.0.1", int(data["port"])), timeout=timeout
-        ) as sock:
-            sock.sendall(
-                (json.dumps({"token": data["token"], "op": "ping"}) + "\n").encode(
-                    "utf-8"
-                )
-            )
-            line = sock.makefile("rb").readline()
-            return bool(line) and json.loads(line.decode("utf-8")).get("type") == "pong"
-    except Exception:
-        return False
-
-
-def session_stream(data: dict, payload: dict, timeout: float = 30.0):
-    sock = socket.create_connection(
-        ("127.0.0.1", int(data["port"])), timeout=timeout
-    )
-    try:
-        handle = sock.makefile("rwb")
-        request = dict(payload)
-        request["token"] = data["token"]
-        handle.write((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
-        handle.flush()
-        while True:
-            line = handle.readline()
-            if not line:
-                break
-            yield json.loads(line.decode("utf-8"))
-    finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
-
-
-def session_request(data: dict, payload: dict, timeout: float = 30.0) -> dict:
-    try:
-        return next(session_stream(data, payload, timeout=timeout))
-    except StopIteration:
-        raise core.RgpuError("daemon closed the connection without a response")
-
-
-def session_put(data: dict, path: str, content: str, timeout: float = 30.0) -> None:
-    rc = None
-    for message in session_stream(
-        data,
-        {"op": "put", "path": path, "data_b64": core.b64_text(content)},
-        timeout=timeout,
-    ):
-        kind = message.get("type")
-        if kind == "end":
-            rc = int(message.get("rc") or 0)
-            break
-        if kind in ("error", "lost"):
-            raise core.RgpuError(message.get("message") or "remote put failed")
-    if rc is None:
-        raise core.RgpuError("remote put did not finish")
-    if rc != 0:
-        raise core.RgpuError(f"remote put failed with exit code {rc}")
-
-
-def start_daemon(project: Path, paths: dict) -> dict:
-    existing = read_session(paths)
-    if existing and ping_session(existing):
-        return existing
-    if existing:
-        try:
-            paths["session"].unlink()
-        except Exception:
-            pass
-
-    daemon = Path(__file__).with_name("rgpu_daemon.py")
-    log = open(paths["daemon_log"], "a", encoding="utf-8")
-    cmd = [sys.executable, str(daemon), "--project", str(project)]
-    kwargs = {
-        "cwd": str(project),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": log,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-    else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **kwargs)
-    log.close()
-
-    deadline = time.time() + 45
-    while time.time() < deadline:
-        data = read_session(paths)
-        if data and ping_session(data):
-            return data
-        if proc.poll() is not None:
-            break
-        time.sleep(0.3)
-    tail = core.tail_text(paths["daemon_log"], 60)
-    raise core.RgpuError(
-        "remote-gpu daemon failed to start"
-        + (f"\n--- daemon.log tail ---\n{tail}" if tail else "")
-    )
-
-
-def ensure_session(project: Path, config: dict, paths: dict) -> dict:
-    data = read_session(paths)
-    if data and ping_session(data):
-        return data
-    if data:
-        try:
-            paths["session"].unlink()
-        except Exception:
-            pass
-    return start_daemon(project, paths)
-
-
-def run_capture(data: dict, command: str, timeout: float = 30.0) -> tuple[int, str]:
-    chunks: list[str] = []
-    rc = None
-    for message in session_stream(
-        data, {"op": "run", "cmd": command, "timeout": timeout}, timeout=timeout + 10
-    ):
-        kind = message.get("type")
-        if kind == "start":
-            continue
-        if kind == "chunk":
-            chunks.append(message.get("data") or "")
-        elif kind == "end":
-            rc = int(message.get("rc") or 0)
-            break
-        elif kind == "timeout":
-            raise core.RgpuError(
-                f"command timed out while still running: {command!r}"
-            )
-        elif kind == "busy":
-            raise core.RgpuError(
-                "the persistent shell is busy with another command; "
-                "use `rgpu wait <id>` or `rgpu status`"
-            )
-        elif kind in ("error", "lost"):
-            raise core.RgpuError(message.get("message") or "remote command failed")
-    if rc is None:
-        raise core.RgpuError("daemon closed the stream before the command finished")
-    return rc, "".join(chunks)
-
-
-def ensure_remote(
-    project: Path,
-    config: dict,
-    adopt: bool = False,
-    quiet: bool = False,
-) -> dict:
-    remote_dir = config["remote_dir"]
-    marker_rel = ".rgpu-remote.json"
-    marker = posixpath.join(remote_dir, marker_rel)
-    script = f"""
-d={core.quote(remote_dir)}
-if [ -e "$d" ]; then
-  if [ -f "$d/{marker_rel}" ]; then
-    echo __MARKER_BEGIN__
-    cat "$d/{marker_rel}"
-    echo
-    echo __MARKER_END__
-  else
-    echo __NO_MARKER__
-  fi
-  if [ -z "$(ls -A "$d" 2>/dev/null)" ]; then echo __EMPTY__; else echo __NONEMPTY__; fi
-else
-  echo __MISSING__
-fi
-"""
-    proc = core.ssh_run(config, script, timeout=30)
-    if proc.returncode != 0:
-        raise core.RgpuError(
-            "cannot inspect remote directory:\n" + (proc.stderr or proc.stdout).strip()
-        )
-    out = proc.stdout
-    if "__MISSING__" in out:
-        created = True
-    elif "__MARKER_BEGIN__" in out:
-        created = False
-        raw = out.split("__MARKER_BEGIN__", 1)[1].split("__MARKER_END__", 1)[0].strip()
-        try:
-            existing = json.loads(raw)
-        except Exception:
-            existing = {}
-        local_root = existing.get("local_root")
-        if local_root and not core.same_local_root(local_root, str(project)):
-            raise core.RgpuError(
-                f"remote directory {remote_dir} belongs to another local project:\n"
-                f"  remote marker: {local_root}\n  local project: {project}\n"
-                "Remote names are 1:1 with local project folder names. "
-                "Rename one of the local project folders or resolve the collision; "
-                "the remote name cannot be overridden."
-            )
-    else:
-        created = False
-        if "__NONEMPTY__" in out and not adopt:
-            raise core.RgpuError(
-                f"remote directory {remote_dir} exists, is not empty, and has no "
-                ".rgpu-remote.json marker.\n"
-                "Refusing to touch it. Use `rgpu ensure --adopt` if it is yours; "
-                "otherwise rename the local project folder (the remote name is fixed)."
-            )
-
-    if created or "__NO_MARKER__" in out:
-        need_write = True
-    else:
-        need_write = False
-
-    source = core.source_dir(config)
-    commands = [f"mkdir -p {core.quote(remote_dir)}"]
-    data_path = posixpath.join(remote_dir, "data")
-    commands.append(f"mkdir -p {core.quote(data_path)}")
-    commands.append(
-        f"mkdir -p {core.quote(posixpath.join(remote_dir, 'logs'))} "
-        f"{core.quote(source)}"
-    )
-    commands.append(core.cleanup_source_links_command(config))
-    if need_write:
-        marker_data = {
-            "project": config["project_name"],
-            "local_root": str(project),
-            "host": config["host"],
-            "created_at": core.iso_now(),
-        }
-        payload = core.b64_text(json.dumps(marker_data, ensure_ascii=False))
-        commands.append(
-            f"printf %s {core.quote(payload)} | base64 -d > {core.quote(marker)}"
-        )
-    cmd = " && ".join(commands)
-    proc = core.ssh_run(config, cmd, timeout=30)
-    if proc.returncode != 0:
-        raise core.RgpuError(
-            "cannot create remote project directory:\n"
-            + (proc.stderr or proc.stdout).strip()
-        )
-    if not quiet:
-        print(f"remote project ready: {remote_dir}")
-
-    return {
-        "remote_dir": remote_dir,
-        "source_dir": source,
-        "created": created or need_write,
-        "marker": marker,
-    }
-
-
-def local_path_for(project: Path, value: str) -> Path:
-    path = Path(value).expanduser()
-    return path if path.is_absolute() else (project / path)
-
-
-def confirm(question: str, yes: bool) -> bool:
+def confirm(question: str, yes: bool) -> None:
     if yes:
-        return True
+        return
     if not sys.stdin.isatty():
-        raise core.RgpuError(
-            f"{question}\nRefusing in non-interactive mode; pass --yes after the user confirms."
-        )
+        raise core.RgpuError(question + " (pass --yes to confirm)")
     answer = input(question + " [y/N] ").strip().lower()
-    return answer in ("y", "yes")
-
-
-# ---------------------------------------------------------------------------
-# host registry / passwordless bootstrap
-# ---------------------------------------------------------------------------
+    if answer not in ("y", "yes"):
+        raise core.RgpuError("cancelled")
 
 
 def global_data() -> dict:
@@ -346,22 +81,19 @@ def ssh_config_details(alias: str) -> dict:
         return {}
     values: dict[str, str] = {}
     for line in proc.stdout.splitlines():
-        if " " in line:
-            key, value = line.split(None, 1)
-            values[key.lower()] = value.strip()
-    port = values.get("port", "")
+        key, _, value = line.partition(" ")
+        values[key.lower()] = value.strip()
     return {
         "hostname": values.get("hostname", ""),
         "user": values.get("user", ""),
-        "port": int(port) if port.isdigit() else 22,
+        "port": values.get("port", "22"),
         "identity_file": values.get("identityfile", ""),
     }
 
 
 def detect_remote_defaults(config: dict) -> dict:
-    command = 'printf "HOME=%s\\n" "$HOME"'
     try:
-        proc = core.ssh_run(config, command, timeout=20)
+        proc = core.ssh_run(config, 'printf "HOME=%s\\n" "$HOME"', timeout=20)
     except Exception:
         return {}
     if proc.returncode != 0:
@@ -371,10 +103,113 @@ def detect_remote_defaults(config: dict) -> dict:
         key, _, value = line.partition("=")
         if key.strip() == "HOME":
             home = value.strip().rstrip("/")
-    return {
-        "home": home,
-        "remote_root": f"{home}/work" if home else "",
+    return {"home": home, "remote_root": f"{home}/work" if home else ""}
+
+
+def _save_project_id(project: Path, project_id: str) -> None:
+    path = core.state_paths(project)["config"]
+    data = core.read_json(path, {})
+    if not isinstance(data, dict):
+        data = {}
+    if data.get("project_id") != project_id:
+        data["project_id"] = project_id
+        core.write_json(path, data)
+
+
+def ensure_remote(
+    project: Path, config: dict, quiet: bool = False, adopt: bool = False
+) -> dict:
+    remote_dir = config["remote_dir"]
+    marker_path = posixpath.join(remote_dir, ".rgpu-remote.json")
+    project_id = str(config.get("project_id") or "")
+
+    proc = core.ssh_run(
+        config, f"cat {core.quote(marker_path)} 2>/dev/null || true", timeout=30
+    )
+    marker_text = proc.stdout.strip()
+    marker: dict = {}
+    if marker_text:
+        try:
+            marker = json.loads(marker_text)
+        except json.JSONDecodeError as exc:
+            raise core.RgpuError(
+                f"remote marker {marker_path} is not valid JSON: {exc}"
+            )
+        if not isinstance(marker, dict):
+            raise core.RgpuError(f"remote marker {marker_path} is not an object")
+        marker_id = str(marker.get("project_id") or "")
+        marker_root = str(marker.get("local_root") or "")
+        if marker_id:
+            if project_id and marker_id != project_id:
+                raise core.RgpuError(
+                    f"remote folder {remote_dir} belongs to another project "
+                    f"(marker project_id={marker_id[:12]}..., local={project_id[:12]}...). "
+                    "Use a different remote_root or remove the remote folder "
+                    "after confirming it is not needed."
+                )
+            if not project_id:
+                project_id = marker_id
+                _save_project_id(project, project_id)
+        else:
+            if not core.same_local_root(marker_root, str(project)):
+                raise core.RgpuError(
+                    f"remote folder {remote_dir} belongs to local project "
+                    f"{marker_root!r}; refusing to reuse it"
+                )
+            if not project_id:
+                project_id = uuid.uuid4().hex
+                _save_project_id(project, project_id)
+    else:
+        probe = core.ssh_run(
+            config,
+            f"test -d {core.quote(remote_dir)} && "
+            f"find {core.quote(remote_dir)} -mindepth 1 -maxdepth 1 -print -quit "
+            "|| true",
+            timeout=30,
+        )
+        if probe.stdout.strip() and not adopt:
+            raise core.RgpuError(
+                f"remote folder {remote_dir} exists, is not empty, and has no "
+                "marker. Pass --adopt only after confirming it is yours."
+            )
+        if not project_id:
+            project_id = uuid.uuid4().hex
+            _save_project_id(project, project_id)
+
+    marker_data = {
+        "project": config["project_name"],
+        "local_root": str(project),
+        "project_id": project_id,
+        "host": config["host"],
+        "created_at": core.iso_now(),
     }
+    commands = [
+        f"mkdir -p {core.quote(remote_dir)}/source "
+        f"{core.quote(remote_dir)}/data {core.quote(remote_dir)}/logs "
+        f"{core.quote(remote_dir)}/.rgpu/jobs",
+        core.cleanup_source_links_command(config),
+        f"printf %s {core.b64_text(json.dumps(marker_data))} | base64 -d "
+        f"> {core.quote(marker_path)}",
+    ]
+    proc = core.ssh_run(config, " && ".join(commands), timeout=60)
+    if proc.returncode != 0:
+        raise core.RgpuError(
+            "cannot prepare remote project: "
+            + (proc.stderr or proc.stdout).strip()
+        )
+    if not quiet:
+        print(f"remote project ready: {remote_dir}")
+    return marker_data
+
+
+def local_path_for(project: Path, value: str) -> Path:
+    path = Path(value).expanduser()
+    return path.resolve() if path.is_absolute() else (project / path).resolve()
+
+
+# ---------------------------------------------------------------------------
+# host management
+# ---------------------------------------------------------------------------
 
 
 def host_add_internal(args) -> dict:
@@ -386,9 +221,7 @@ def host_add_internal(args) -> dict:
     )
     alias = core.slugify(alias, fallback="gpu-server") if alias else ""
     if not alias:
-        raise core.RgpuError(
-            "host add needs --alias, or --hostname and --user"
-        )
+        raise core.RgpuError("host add needs --alias, or --hostname and --user")
     if not hostname or not user:
         details = ssh_config_details(alias)
         hostname = hostname or details.get("hostname", "")
@@ -459,7 +292,13 @@ def host_add_internal(args) -> dict:
                     f"Detail: {detail}"
                 )
             fingerprint = bootstrap.install_key(
-                hostname, port, user, password, pubkey
+                hostname,
+                port,
+                user,
+                password,
+                pubkey,
+                accept_new=getattr(args, "accept_new_host_key", False),
+                expected_fingerprint=getattr(args, "trust_host_key", ""),
             )
             ok, detail = bootstrap.test_direct(hostname, port, user, key)
             if not ok:
@@ -521,897 +360,6 @@ def remove_ssh_config_block(alias: str) -> bool:
     backup.write_text(text, encoding="utf-8")
     path.write_text(new_text, encoding="utf-8")
     return True
-
-
-def job_status(config: dict, job: dict) -> dict:
-    log = job.get("log") or ""
-    if job.get("mode") == "tmux" and job.get("session"):
-        proc = core.ssh_run(
-            config,
-            f"tmux has-session -t {core.quote(job['session'])} 2>/dev/null "
-            "&& echo alive || echo dead",
-            timeout=20,
-        )
-        alive = proc.stdout.strip().endswith("alive")
-        if alive:
-            return {"state": "running", "rc": None}
-    elif job.get("mode") == "nohup" and job.get("pid"):
-        proc = core.ssh_run(
-            config,
-            f"kill -0 {int(job['pid'])} 2>/dev/null && echo alive || echo dead",
-            timeout=20,
-        )
-        if proc.stdout.strip().endswith("alive"):
-            return {"state": "running", "rc": None}
-
-    if job.get("status") == "stopped":
-        return {"state": "stopped", "rc": job.get("rc")}
-
-    tail = ""
-    if log:
-        proc = core.ssh_run(
-            config, f"tail -n 8 {core.quote(log)} 2>/dev/null", timeout=20
-        )
-        tail = proc.stdout
-    for line in reversed(tail.splitlines()):
-        if line.startswith("__RGP_EXIT__ "):
-            try:
-                rc = int(line.rsplit(" ", 1)[1])
-            except Exception:
-                rc = None
-            return {"state": "failed" if rc else "finished", "rc": rc, "tail": tail}
-    return {"state": "unknown", "rc": None, "tail": tail}
-
-
-def save_jobs(paths: dict, jobs: dict) -> None:
-    core.write_json(paths["jobs"], jobs)
-
-
-# ---------------------------------------------------------------------------
-# commands
-# ---------------------------------------------------------------------------
-
-
-def cmd_setup(args) -> int:
-    project = project_path(args)
-    data = global_data()
-    hosts = data.get("hosts", {})
-    ssh_hosts = core.list_ssh_hosts()
-    project_data = core.read_json(core.state_paths(project)["config"], {})
-    if not isinstance(project_data, dict):
-        project_data = {}
-    project_fallback = {} if args.global_config else project_data
-
-    host = (args.host or "").strip()
-    if host and ("@" in host or ":" in host):
-        spec = core.normalize_host_spec(host)
-        args.hostname = args.hostname or spec.get("hostname")
-        args.user = args.user or spec.get("user")
-        args.port = args.port or spec.get("port")
-        host = args.alias or core.alias_from_host(
-            args.hostname or "", args.user or "", args.port
-        )
-        args.alias = host
-
-    if not host:
-        host = (
-            ("" if args.global_config else project_data.get("host", ""))
-            or data.get("default_host")
-            or ""
-        )
-
-    if not host:
-        known = sorted(set(hosts) | set(ssh_hosts))
-        if args.yes or not sys.stdin.isatty():
-            detail = f" (known: {', '.join(known)})" if known else ""
-            raise core.RgpuError(
-                "no host selected. Pass --host <alias>"
-                + detail
-                + " or --host user@hostname:port."
-            )
-        if known:
-            print("known hosts:")
-            for index, alias in enumerate(known, 1):
-                print(f"  {index}. {alias}")
-            answer = input("select a number, or enter user@hostname:port: ").strip()
-            if answer.isdigit() and 1 <= int(answer) <= len(known):
-                host = known[int(answer) - 1]
-            else:
-                host = answer
-        else:
-            host = input("host alias or user@hostname:port: ").strip()
-        if not host:
-            raise core.RgpuError("no host selected")
-        if "@" in host or ":" in host:
-            spec = core.normalize_host_spec(host)
-            args.hostname = args.hostname or spec.get("hostname")
-            args.user = args.user or spec.get("user")
-            args.port = args.port or spec.get("port")
-            host = args.alias or core.alias_from_host(
-                args.hostname or "", args.user or "", args.port
-            )
-            args.alias = host
-
-    entry = hosts.get(host) or {"alias": host, "ssh_mode": "alias"}
-    if entry.get("ssh_mode", "alias") == "alias" and not entry.get("hostname"):
-        details = ssh_config_details(host)
-        if details:
-            entry = {**details, **entry}
-            hosts[host] = entry
-    temp = host_temp_config(host, entry)
-    ok, detail = core.ssh_test(temp, "true", timeout=15)
-
-    if not ok:
-        password_env = args.password_env or "RGPU_PASSWORD"
-        password = ""
-        if args.hostname and args.user:
-            password = core.read_password(
-                password_env,
-                f"Password for {args.user}@{args.hostname}: ",
-            )
-            args.password = password
-        can_bootstrap = bool(args.hostname and args.user) and bool(
-            password or args.identity_file
-        )
-        if not can_bootstrap:
-            raise core.RgpuError(
-                f"passwordless SSH failed for host {host!r}:\n{detail}\n"
-                "Configure it with `rgpu host add ...`, or pass "
-                "--hostname/--user/--identity-file/--password-env to setup."
-            )
-        args.alias = args.alias or host
-        entry = host_add_internal(args)
-        host = entry["alias"]
-        hosts = global_data().get("hosts", {})
-        temp = host_temp_config(host, entry)
-        ok, detail = core.ssh_test(temp, "true", timeout=15)
-        if not ok:
-            raise core.RgpuError(
-                "host setup succeeded but the SSH test failed: " + detail
-            )
-    elif host not in hosts:
-        details = ssh_config_details(host)
-        entry = {
-            "alias": host,
-            "ssh_mode": "alias",
-            "hostname": details.get("hostname", ""),
-            "user": details.get("user", ""),
-            "port": details.get("port", 22),
-            "identity_file": details.get("identity_file", ""),
-            "remote_root": "",
-        }
-        hosts[host] = entry
-
-    detected = detect_remote_defaults(temp)
-    remote_root = (
-        args.remote_root
-        or project_fallback.get("remote_root")
-        or entry.get("remote_root")
-        or data.get("remote_root")
-        or detected.get("remote_root")
-        or ""
-    ).rstrip("/")
-    if not remote_root:
-        raise core.RgpuError(
-            "remote_root is empty. Pass --remote-root <absolute path>."
-        )
-    transport = (
-        args.transport
-        or project_fallback.get("transport")
-        or entry.get("transport")
-        or data.get("transport")
-        or "auto"
-    )
-
-    entry_update = {
-        "remote_root": remote_root,
-        "transport": transport,
-    }
-    if args.global_config:
-        entry = {**entry, **entry_update}
-        data["default_host"] = host
-        data["remote_root"] = remote_root
-        data["transport"] = transport
-    else:
-        # Project-specific overrides must not rewrite the host's defaults.
-        entry = {
-            **entry,
-            **{
-                key: value
-                for key, value in entry_update.items()
-                if not entry.get(key)
-            },
-        }
-    hosts[host] = entry
-    data["hosts"] = hosts
-    if not data.get("default_host"):
-        data["default_host"] = host
-    core.save_global_config(data)
-    if args.global_config:
-        path = core.global_config_path()
-        kind = "global"
-    else:
-        project_cfg = {
-            "host": host,
-            "remote_root": remote_root,
-            "transport": transport,
-        }
-        path = core.save_project_config(project, project_cfg)
-        kind = "project"
-
-    if args.gitignore:
-        core.ensure_gitignore(project)
-    entry = global_data().get("hosts", {}).get(host, entry)
-    target = entry.get("hostname") or host
-    print(f"{kind} config: {path}")
-    print(f"host: {host}")
-    print(
-        "connection: "
-        f"{entry.get('user', '')}@{target}:{entry.get('port', '')} "
-        f"({entry.get('ssh_mode', 'alias')})"
-    )
-    print(f"remote root: {remote_root}")
-    print(f"project folder: {project.name}")
-    print(f"remote dir: {posixpath.join(remote_root, project.name)}")
-    print("remote folder name is always the local project folder name (1:1).")
-    print("next: python rgpu.py doctor")
-    return 0
-
-
-def cmd_open(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    data = ensure_session(project, config, paths)
-    status = session_request(data, {"op": "status"})
-    print(
-        f"connected: {config['host']}\n"
-        f"remote: {config['remote_dir']}\n"
-        f"cwd: {status.get('cwd')}\n"
-        f"reconnects: {status.get('reconnect_count', 0)}"
-    )
-    return 0
-
-
-def cmd_close(args) -> int:
-    project, config, paths = load(args)
-    data = read_session(paths)
-    if not data or not ping_session(data):
-        print("not running")
-        return 0
-    try:
-        session_request(data, {"op": "close"}, timeout=5)
-    except Exception:
-        pass
-    time.sleep(0.5)
-    try:
-        paths["session"].unlink()
-    except Exception:
-        pass
-    print("closed")
-    return 0
-
-
-def cmd_status(args) -> int:
-    project, config, paths = load(args)
-    data = read_session(paths)
-    if not data or not ping_session(data):
-        print("not running")
-        return 0
-    status = session_request(data, {"op": "status"})
-    jobs = core.read_json(paths["jobs"], {})
-    print(
-        f"connected: {status.get('connected')}\n"
-        f"host: {data.get('host')}\n"
-        f"remote: {data.get('remote_dir')}\n"
-        f"cwd: {status.get('cwd')}\n"
-        f"active_command: {status.get('active')}\n"
-        f"reconnects: {status.get('reconnect_count', 0)}\n"
-        f"jobs: {len(jobs)}"
-    )
-    return 0
-
-
-def cmd_ensure(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, adopt=args.adopt, quiet=False)
-    return 0
-
-
-def cmd_run(args) -> int:
-    project, config, paths = load(args)
-    command = " ".join(args.cmd).strip()
-    if not command:
-        raise core.RgpuError("empty command")
-    ensure_remote(project, config, quiet=True)
-    data = ensure_session(project, config, paths)
-
-    log_path = paths["logs"] / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
-    collected: list[str] = []
-    seq = None
-    rc = None
-    timed_out = False
-    with open(log_path, "w", encoding="utf-8") as log:
-        log.write(f"# command: {command}\n# started: {core.iso_now()}\n\n")
-        for message in session_stream(
-            data,
-            {"op": "run", "cmd": command, "timeout": args.timeout},
-            timeout=args.timeout + 15,
-        ):
-            kind = message.get("type")
-            if kind == "start":
-                seq = message.get("id")
-                log.write(f"# seq: {seq}\n")
-            elif kind == "chunk":
-                text = message.get("data") or ""
-                collected.append(text)
-                log.write(text)
-                if not args.json:
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
-            elif kind == "end":
-                rc = int(message.get("rc") or 0)
-                log.write(f"\n# exit: {rc}\n")
-                break
-            elif kind == "timeout":
-                seq = message.get("id")
-                timed_out = True
-                break
-            elif kind == "busy":
-                raise core.RgpuError(
-                    f"persistent shell busy with command {message.get('id')}; "
-                    "use `rgpu wait <id>`"
-                )
-            elif kind in ("error", "lost"):
-                raise core.RgpuError(message.get("message") or "remote command failed")
-
-    if args.json:
-        core.print_json(
-            {
-                "id": seq,
-                "rc": rc,
-                "timed_out": timed_out,
-                "output": "".join(collected),
-                "log": str(log_path),
-            }
-        )
-    if timed_out:
-        print(
-            f"\n[still running] id={seq}; use `rgpu wait {seq}` or check the job log",
-            file=sys.stderr,
-        )
-        return 124
-    return rc if rc is not None else 1
-
-
-def cmd_wait(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    data = ensure_session(project, config, paths)
-    rc = None
-    for message in session_stream(
-        data, {"op": "wait", "id": args.id, "timeout": args.timeout}, timeout=args.timeout + 15
-    ):
-        kind = message.get("type")
-        if kind == "chunk":
-            sys.stdout.write(message.get("data") or "")
-            sys.stdout.flush()
-        elif kind == "end":
-            rc = int(message.get("rc") or 0)
-            break
-        elif kind == "timeout":
-            print(f"\n[still running] id={args.id}", file=sys.stderr)
-            return 124
-        elif kind in ("error", "lost"):
-            raise core.RgpuError(message.get("message") or "wait failed")
-    return rc if rc is not None else 1
-
-
-def cmd_push(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    transport, reason = core.choose_transport(config, paths["cache"], args.transport)
-    print(f"transport: {transport} ({reason})")
-    if args.prune and transport != "rsync":
-        raise core.RgpuError(
-            "--prune is only supported with rsync. Use --transport rsync, or delete "
-            "stale files manually after reviewing the dry-run."
-        )
-    if args.prune:
-        confirm(
-            f"Prune will delete remote files under {config['remote_dir']} that are "
-            "not present locally. Continue?",
-            args.yes,
-        )
-    result = None
-    last_error = None
-    for attempt in range(2):
-        try:
-            result = sync.push(
-                project,
-                config,
-                transport,
-                dry_run=args.dry_run,
-                prune=args.prune,
-            )
-            if result.get("rc") == 0:
-                break
-            last_error = f"transport exited {result.get('rc')}"
-        except core.RgpuError as exc:
-            last_error = str(exc)
-            fatal = (
-                "not installed locally" in last_error
-                or "not found locally" in last_error
-                or "was requested but" in last_error
-            )
-            if attempt == 0 and not fatal:
-                print("push failed; retrying once...", file=sys.stderr)
-                time.sleep(2)
-                continue
-            raise
-        if attempt == 0:
-            print("push failed; retrying once...", file=sys.stderr)
-            time.sleep(2)
-    if result is None or result.get("rc") != 0:
-        raise core.RgpuError(f"push failed: {last_error}")
-    if result.get("stdout"):
-        print(result["stdout"], end="" if result["stdout"].endswith("\n") else "\n")
-    if result.get("stderr"):
-        print(result["stderr"], file=sys.stderr)
-    return 0
-
-
-def cmd_pull(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    size = sync.remote_size(config, args.remote_path)
-    limit = int(config.get("pull_confirm_mb") or 2048) * 1024 * 1024
-    if size > limit and not args.yes:
-        confirm(
-            f"Remote path is {core.human_size(size)}. Pull it to the local machine?",
-            args.yes,
-        )
-    transport, reason = core.choose_transport(config, paths["cache"], args.transport)
-    print(f"transport: {transport} ({reason})")
-    basename = posixpath.basename(args.remote_path.rstrip("/")) or "artifact"
-    if args.local_path:
-        local = local_path_for(project, args.local_path)
-        if (local.exists() and local.is_dir()) or str(args.local_path).endswith(
-            ("/", "\\")
-        ):
-            local = local / basename
-        local_path = str(local)
-    else:
-        rel = Path(args.remote_path.replace("\\", "/"))
-        if args.remote_path.startswith("/") or ".." in rel.parts:
-            local_path = str(project / basename)
-        else:
-            local_path = str(project / rel)
-    result = sync.pull(config, args.remote_path, local_path, transport)
-    print(f"pulled: {result['target']}")
-    if args.verify:
-        verification = sync.verify(config, args.remote_path, result["target"])
-        if verification.get("kind") == "file":
-            ok = verification.get("match")
-            print(f"verify: {'ok' if ok else 'MISMATCH'} (sha256/size)")
-            return 0 if ok else 1
-    return 0
-
-
-def cmd_verify(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    local_path = (
-        str(local_path_for(project, args.local_path)) if args.local_path else None
-    )
-    result = sync.verify(config, args.path, local_path)
-    core.print_json(result)
-    if result.get("kind") == "file" and result.get("local_path"):
-        return 0 if result.get("match") else 1
-    return 0
-
-
-def _build_job_wrapper(
-    config: dict,
-    run_id: str,
-    command: str | None,
-    script: str | None,
-    gpu: str | None,
-) -> tuple[str, str, str]:
-    """Return (remote wrapper path, remote log path, wrapper text).
-
-    The wrapper is generic: it only cds to source, optionally pins a GPU and
-    runs either the user's script or command. Environment activation, output
-    layout and GPU choice are the caller's business.
-    """
-    remote_dir = config["remote_dir"]
-    control = posixpath.join(remote_dir, ".rgpu", "jobs")
-    wrapper = posixpath.join(control, f"{run_id}.sh")
-    log = posixpath.join(remote_dir, "logs", f"{run_id}.log")
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -u",
-        f"cd {core.quote(core.source_dir(config))}",
-        f'echo "START $(date -Is) HOST $(hostname) RUN {run_id}"',
-    ]
-    if gpu is not None:
-        lines.append(f"export CUDA_VISIBLE_DEVICES={core.quote(str(gpu))}")
-    if script:
-        lines.append(f"bash {core.quote(script)}")
-    else:
-        lines.append(command or "true")
-    lines += [
-        "rc=$?",
-        'echo "__RGP_EXIT__ $rc"',
-        "exit $rc",
-        "",
-    ]
-    return wrapper, log, "\n".join(lines)
-
-
-def cmd_job(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    data = ensure_session(project, config, paths)
-    name = core.slugify(args.name or "")
-    if not name or name == "job":
-        raise core.RgpuError("--name is required (letters, digits, -, _)")
-    run_id = name
-    session_name = core.slugify(f"{config['project_name']}-{run_id}")
-    source = core.source_dir(config)
-
-    jobs = core.read_json(paths["jobs"], {})
-    existing = jobs.get(run_id)
-    if existing and existing.get("session"):
-        _rc, output = run_capture(
-            data,
-            f"tmux has-session -t {core.quote(existing['session'])} 2>/dev/null "
-            "&& echo alive || echo dead",
-            timeout=20,
-        )
-        if "alive" in output:
-            raise core.RgpuError(
-                f"job {run_id!r} is already running in tmux session "
-                f"{existing['session']!r}; use a different --name or stop it first"
-            )
-    _rc, output = run_capture(
-        data,
-        f"tmux has-session -t {core.quote(session_name)} 2>/dev/null "
-        "&& echo alive || echo dead",
-        timeout=20,
-    )
-    if "alive" in output:
-        raise core.RgpuError(
-            f"tmux session {session_name!r} already exists but is not in .rgpu/jobs.json"
-        )
-
-    gpu = None
-    if args.gpu and args.gpu not in ("none", "cpu", "-1", "no"):
-        if not re.fullmatch(r"[0-9,]+", args.gpu):
-            raise core.RgpuError("--gpu expects an index/list like 0 or 0,1, or none")
-        gpu = args.gpu
-
-    script_path = None
-    command = None
-    if args.script:
-        raw_script = args.script.replace("\\", "/")
-        script_path = (
-            posixpath.normpath(raw_script)
-            if raw_script.startswith("/")
-            else posixpath.normpath(posixpath.join(source, raw_script))
-        )
-    cmd_args = list(args.cmd)
-    if cmd_args and cmd_args[0] == "--":
-        cmd_args = cmd_args[1:]
-    if script_path and cmd_args:
-        raise core.RgpuError("use either --script or a command, not both")
-    if cmd_args:
-        command = cmd_args[0] if len(cmd_args) == 1 else " ".join(
-            shlex.quote(value) for value in cmd_args
-        )
-    if not script_path and not command:
-        raise core.RgpuError(
-            "nothing to run; use --script <path> or: rgpu job --name x -- <command>"
-        )
-
-    wrapper, log, wrapper_text = _build_job_wrapper(
-        config, run_id, command, script_path, gpu
-    )
-    session_put(data, f".rgpu/jobs/{run_id}.sh", wrapper_text)
-    _rc, output = run_capture(
-        data, f"chmod +x {core.quote(wrapper)}", timeout=20
-    )
-    if _rc != 0:
-        raise core.RgpuError("failed to chmod job wrapper")
-
-    tmux_cmd = (
-        f"mkdir -p {core.quote(posixpath.dirname(log))} && "
-        f"tmux new-session -d -s {core.quote(session_name)} "
-        f"-c {core.quote(source)} "
-        f"\"bash {core.quote(wrapper)} > {core.quote(log)} 2>&1\""
-    )
-    _rc, output = run_capture(data, tmux_cmd, timeout=30)
-    mode = "tmux"
-    if _rc != 0:
-        pid_cmd = (
-            f"mkdir -p {core.quote(posixpath.dirname(log))} && "
-            f"cd {core.quote(source)} && "
-            f"setsid nohup bash {core.quote(wrapper)} > {core.quote(log)} 2>&1 "
-            "< /dev/null & echo $!"
-        )
-        _rc, output = run_capture(data, pid_cmd, timeout=30)
-        if _rc != 0:
-            raise core.RgpuError("failed to start job:\n" + output)
-        mode = "nohup"
-        session_name = None
-        pid = output.strip().splitlines()[-1].strip()
-    else:
-        pid = None
-
-    started_at = core.iso_now()
-    jobs[run_id] = {
-        "name": run_id,
-        "mode": mode,
-        "session": session_name,
-        "pid": pid,
-        "gpu": gpu,
-        "command": command,
-        "script": script_path,
-        "log": log,
-        "started_at": started_at,
-        "status": "running",
-    }
-    save_jobs(paths, jobs)
-
-    time.sleep(3)
-    if mode == "tmux":
-        _rc, output = run_capture(
-            data,
-            f"tmux has-session -t {core.quote(session_name)} 2>/dev/null "
-            "&& echo alive || echo dead",
-            timeout=20,
-        )
-        if "alive" not in output:
-            _rc, tail = run_capture(
-                data, f"tail -n 60 {core.quote(log)}", timeout=20
-            )
-            match = re.search(r"__RGP_EXIT__ (\d+)", tail)
-            exit_code = int(match.group(1)) if match else None
-            if exit_code == 0:
-                jobs[run_id]["status"] = "finished"
-                jobs[run_id]["rc"] = 0
-                save_jobs(paths, jobs)
-                print(f"job: {run_id}")
-                print(f"mode: {mode}")
-                print(f"gpu: {gpu if gpu is not None else 'none'}")
-                print(f"log: {log}")
-                print("job finished before the 3s probe.")
-                return 0
-            jobs[run_id]["status"] = "failed"
-            jobs[run_id]["rc"] = exit_code
-            save_jobs(paths, jobs)
-            raise core.RgpuError(
-                "job exited before the 3s probe"
-                + (f" with code {exit_code}" if exit_code is not None else "")
-                + "; log tail:\n"
-                + (tail or output)
-            )
-
-    _rc, tail = run_capture(data, f"tail -n 15 {core.quote(log)}", timeout=20)
-    print(f"job: {run_id}")
-    print(f"mode: {mode}")
-    if session_name:
-        print(f"session: {session_name}")
-    print(f"gpu: {gpu if gpu is not None else 'none'}")
-    print(f"log: {log}")
-    if tail.strip():
-        print("--- log head ---")
-        print(tail.rstrip())
-    print("next: python rgpu.py jobs")
-    print(f"      python rgpu.py logs {run_id} --tail 80")
-    return 0
-
-
-def cmd_jobs(args) -> int:
-    project, config, paths = load(args)
-    jobs = core.read_json(paths["jobs"], {})
-    if not jobs:
-        print("no jobs")
-        return 0
-    rows = []
-    changed = False
-    for name, job in jobs.items():
-        status = job_status(config, job)
-        if status.get("state") != job.get("status"):
-            job["status"] = status.get("state")
-            job["rc"] = status.get("rc")
-            changed = True
-        rows.append(
-            [
-                name,
-                status.get("state", "?"),
-                "none" if job.get("gpu") is None else str(job.get("gpu")),
-                job.get("started_at", "")[:19],
-                job.get("log", ""),
-            ]
-        )
-    if changed:
-        save_jobs(paths, jobs)
-    if args.json:
-        core.print_json(jobs)
-    else:
-        print(core.format_table(["NAME", "STATUS", "GPU", "STARTED", "LOG"], rows))
-    return 0
-
-
-def cmd_logs(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    jobs = core.read_json(paths["jobs"], {})
-    job = jobs.get(args.name)
-    if not job:
-        raise core.RgpuError(f"unknown job {args.name!r}; run `rgpu jobs`")
-    data = ensure_session(project, config, paths)
-    if args.follow:
-        # The remote `timeout` prevents a timed-out follow from leaving a
-        # `tail -f` process holding the persistent shell.
-        command = (
-            f"timeout {int(args.timeout)}s tail -n {int(args.tail)} -f "
-            f"{core.quote(job['log'])}"
-        )
-    else:
-        command = f"tail -n {int(args.tail)} {core.quote(job['log'])}"
-    timeout = args.timeout + (2 if args.follow else 0)
-    rc = None
-    for message in session_stream(
-        data, {"op": "run", "cmd": command, "timeout": timeout}, timeout=timeout + 10
-    ):
-        kind = message.get("type")
-        if kind == "chunk":
-            sys.stdout.write(message.get("data") or "")
-            sys.stdout.flush()
-        elif kind == "end":
-            rc = int(message.get("rc") or 0)
-            break
-        elif kind == "timeout":
-            print("\n[follow stopped at timeout]", file=sys.stderr)
-            return 124
-        elif kind in ("error", "lost", "busy"):
-            raise core.RgpuError(message.get("message") or "logs failed")
-    return rc if rc is not None else 0
-
-
-def cmd_stop(args) -> int:
-    project, config, paths = load(args)
-    ensure_remote(project, config, quiet=True)
-    jobs = core.read_json(paths["jobs"], {})
-    job = jobs.get(args.name)
-    if not job:
-        raise core.RgpuError(f"unknown job {args.name!r}; run `rgpu jobs`")
-    confirm(f"Stop job {args.name!r}?", args.yes)
-    data = ensure_session(project, config, paths)
-    if job.get("mode") == "tmux" and job.get("session"):
-        run_capture(
-            data,
-            f"tmux send-keys -t {core.quote(job['session'])} C-c 2>/dev/null || true",
-            timeout=20,
-        )
-        time.sleep(2)
-        run_capture(
-            data,
-            f"tmux kill-session -t {core.quote(job['session'])} 2>/dev/null || true",
-            timeout=20,
-        )
-    elif job.get("pid"):
-        run_capture(data, f"kill -TERM {int(job['pid'])} 2>/dev/null || true", timeout=20)
-    job["status"] = "stopped"
-    save_jobs(paths, jobs)
-    print(f"stopped: {args.name}")
-    return 0
-
-
-def cmd_attach(args) -> int:
-    project, config, paths = load(args)
-    jobs = core.read_json(paths["jobs"], {})
-    job = jobs.get(args.name)
-    if not job or job.get("mode") != "tmux" or not job.get("session"):
-        raise core.RgpuError(f"job {args.name!r} is not a tmux job")
-    print(f'ssh -t {config["host"]} "tmux attach -t {job["session"]}"')
-    return 0
-
-
-def cmd_doctor(args) -> int:
-    project, config, paths = load(args)
-    local_rows = [
-        ["python", sys.version.split()[0], "ok"],
-        ["platform", "windows" if core.is_windows() else sys.platform, "ok"],
-        ["ssh", core.which("ssh") or "MISSING", "ok" if core.which("ssh") else "fail"],
-        ["tar", core.which("tar") or "MISSING", "ok" if core.which("tar") else "fail"],
-        ["rsync", core.which("rsync") or "none", "ok" if core.which("rsync") else "warn"],
-    ]
-    print(core.format_table(["LOCAL", "VALUE", "STATUS"], local_rows))
-    print()
-
-    remote_dir = config["remote_dir"]
-    script = f"""
-echo __HOST__ $(hostname)
-echo __USER__ $(whoami)
-echo __UNAME__ $(uname -srm)
-echo __TMUX__ $(command -v tmux || true)
-echo __TMUXV__ $(tmux -V 2>/dev/null || true)
-echo __SCREEN__ $(command -v screen || true)
-echo __RSYNC__ $(command -v rsync || true)
-echo __RSYNCV__ $(rsync --version 2>/dev/null | head -n 1)
-echo __CONDA__ $(command -v conda || true)
-echo __PY__ $(python --version 2>&1 || true)
-echo __GPU_BEGIN__
-nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null || true
-echo __GPU_END__
-echo __DF_BEGIN__
-df -h {core.quote(config['remote_root'])} 2>/dev/null | tail -n +2 || true
-df -i {core.quote(config['remote_root'])} 2>/dev/null | tail -n +2 || true
-echo __DF_END__
-echo __DIR_BEGIN__
-ls -ld {core.quote(remote_dir)} 2>&1 || true
-ls -ld {core.quote(core.source_dir(config))} 2>&1 || true
-ls -ld {core.quote(posixpath.join(remote_dir, 'data'))} {core.quote(posixpath.join(remote_dir, 'logs'))} 2>&1 || true
-cat {core.quote(posixpath.join(remote_dir, '.rgpu-remote.json'))} 2>/dev/null || true
-echo
-echo __DIR_END__
-"""
-    try:
-        proc = core.ssh_run(config, script, timeout=60)
-    except subprocess.TimeoutExpired:
-        print("remote probe timed out", file=sys.stderr)
-        return 1
-    if proc.returncode != 0:
-        print("remote probe failed:\n" + (proc.stderr or proc.stdout), file=sys.stderr)
-        return 1
-
-    values: dict[str, str] = {}
-    sections: dict[str, list[str]] = {"GPU": [], "DF": [], "DIR": []}
-    current = None
-    for line in proc.stdout.splitlines():
-        stripped = line.strip()
-        marker = re.match(r"^__([A-Za-z0-9_]+)__\s*(.*)$", stripped)
-        if marker:
-            key, value = marker.group(1), marker.group(2)
-            if key.endswith("_BEGIN"):
-                current = key[:-6]
-                continue
-            if key.endswith("_END"):
-                current = None
-                continue
-            values[key] = value
-            continue
-        if current:
-            sections.setdefault(current, []).append(line)
-
-    remote_rows = [
-        ["host", values.get("HOST", "?"), "ok"],
-        ["user", values.get("USER", "?"), "ok"],
-        ["os", values.get("UNAME", "?"), "ok"],
-        ["tmux", values.get("TMUXV") or values.get("TMUX") or "MISSING", "ok" if values.get("TMUX") else "warn"],
-        ["rsync", values.get("RSYNCV") or values.get("RSYNC") or "MISSING", "ok" if values.get("RSYNC") else "warn"],
-        ["conda", values.get("CONDA", "MISSING"), "ok" if values.get("CONDA") else "warn"],
-        ["python", values.get("PY", "?"), "ok"],
-    ]
-    print(core.format_table(["REMOTE", "VALUE", "STATUS"], remote_rows))
-    print()
-
-    if sections["GPU"]:
-        print("GPU (index, name, total MiB, free MiB):")
-        for line in sections["GPU"]:
-            print("  " + line)
-    if sections["DF"]:
-        print("DISK:")
-        for line in sections["DF"]:
-            print("  " + line)
-    if sections["DIR"]:
-        print("REMOTE DIR:")
-        for line in sections["DIR"]:
-            print("  " + line)
-
-    return 0
 
 
 def cmd_host_add(args) -> int:
@@ -1512,13 +460,209 @@ def cmd_host_remove(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# setup / status / ensure
+# ---------------------------------------------------------------------------
+
+
+def cmd_setup(args) -> int:
+    project = project_path(args)
+    data = global_data()
+    hosts = data.get("hosts", {})
+    ssh_hosts = core.list_ssh_hosts()
+    project_paths = core.state_paths(project)
+    project_data = core.read_json(project_paths["config"], {})
+    if not isinstance(project_data, dict):
+        project_data = {}
+    project_fallback = {} if args.global_config else project_data
+
+    host = (args.host or "").strip()
+    if host and ("@" in host or ":" in host):
+        spec = core.normalize_host_spec(host)
+        args.hostname = args.hostname or spec.get("hostname")
+        args.user = args.user or spec.get("user")
+        args.port = args.port or spec.get("port")
+        host = args.alias or core.alias_from_host(
+            args.hostname or "", args.user or "", args.port
+        )
+        args.alias = host
+
+    if not host:
+        host = (
+            ("" if args.global_config else project_data.get("host", ""))
+            or data.get("default_host")
+            or ""
+        )
+
+    if not host:
+        known = sorted(set(hosts) | set(ssh_hosts))
+        if args.yes or not sys.stdin.isatty():
+            detail = f" (known: {', '.join(known)})" if known else ""
+            raise core.RgpuError(
+                "no host selected. Pass --host <alias>"
+                + detail
+                + " or --host user@hostname:port."
+            )
+        if known:
+            print("known hosts:")
+            for index, alias in enumerate(known, 1):
+                print(f"  {index}. {alias}")
+            answer = input("select a number, or enter user@hostname:port: ").strip()
+            if answer.isdigit() and 1 <= int(answer) <= len(known):
+                host = known[int(answer) - 1]
+            else:
+                host = answer
+        else:
+            host = input("host alias or user@hostname:port: ").strip()
+        if not host:
+            raise core.RgpuError("no host selected")
+        if "@" in host or ":" in host:
+            spec = core.normalize_host_spec(host)
+            args.hostname = args.hostname or spec.get("hostname")
+            args.user = args.user or spec.get("user")
+            args.port = args.port or spec.get("port")
+            host = args.alias or core.alias_from_host(
+                args.hostname or "", args.user or "", args.port
+            )
+            args.alias = host
+
+    entry = hosts.get(host) or {"alias": host, "ssh_mode": "alias"}
+    if entry.get("ssh_mode", "alias") == "alias" and not entry.get("hostname"):
+        details = ssh_config_details(host)
+        if details:
+            entry = {**details, **entry}
+            hosts[host] = entry
+    temp = host_temp_config(host, entry)
+    ok, detail = core.ssh_test(temp, "true", timeout=15)
+
+    if not ok:
+        password_env = args.password_env or "RGPU_PASSWORD"
+        password = ""
+        if args.hostname and args.user:
+            password = core.read_password(
+                password_env,
+                f"Password for {args.user}@{args.hostname}: ",
+            )
+            args.password = password
+        can_bootstrap = bool(args.hostname and args.user) and bool(
+            password or args.identity_file
+        )
+        if not can_bootstrap:
+            raise core.RgpuError(
+                f"passwordless SSH failed for host {host!r}:\n{detail}\n"
+                "Configure it with `rgpu host add ...`, or pass "
+                "--hostname/--user/--identity-file/--password-env to setup."
+            )
+        args.alias = args.alias or host
+        entry = host_add_internal(args)
+        host = entry["alias"]
+        hosts = global_data().get("hosts", {})
+        temp = host_temp_config(host, entry)
+        ok, detail = core.ssh_test(temp, "true", timeout=15)
+        if not ok:
+            raise core.RgpuError(
+                "host setup succeeded but the SSH test failed: " + detail
+            )
+
+    detected = detect_remote_defaults(temp)
+    remote_root = (
+        args.remote_root
+        or project_fallback.get("remote_root")
+        or entry.get("remote_root")
+        or data.get("remote_root")
+        or detected.get("remote_root")
+        or ""
+    ).rstrip("/")
+    if not remote_root:
+        raise core.RgpuError(
+            "remote_root is empty. Pass --remote-root <absolute path>."
+        )
+    if not remote_root.startswith("/"):
+        raise core.RgpuError("remote_root must be an absolute POSIX path")
+    transport = (
+        args.transport
+        or project_fallback.get("transport")
+        or entry.get("transport")
+        or data.get("transport")
+        or "auto"
+    )
+    scheduler = (
+        args.scheduler
+        or project_fallback.get("scheduler")
+        or entry.get("scheduler")
+        or data.get("scheduler")
+        or "auto"
+    )
+    env_setup = (
+        args.env_setup
+        if args.env_setup is not None
+        else (
+            project_fallback.get("env_setup")
+            or entry.get("env_setup")
+            or data.get("env_setup")
+            or ""
+        )
+    )
+    project_id = str(project_data.get("project_id") or uuid.uuid4().hex)
+
+    if args.global_config:
+        entry = {
+            **entry,
+            "remote_root": remote_root,
+            "transport": transport,
+            "scheduler": scheduler,
+        }
+        hosts[host] = entry
+        data["hosts"] = hosts
+        data["default_host"] = host
+        data["remote_root"] = remote_root
+        data["transport"] = transport
+        data["scheduler"] = scheduler
+        core.save_global_config(data)
+        path = core.global_config_path()
+        kind = "global"
+    else:
+        project_cfg = {
+            "host": host,
+            "remote_root": remote_root,
+            "transport": transport,
+            "scheduler": scheduler,
+            "project_id": project_id,
+        }
+        if str(env_setup or "").strip():
+            project_cfg["env_setup"] = str(env_setup).strip()
+        path = core.save_project_config(project, project_cfg)
+        kind = "project"
+
+    if args.gitignore:
+        core.ensure_gitignore(project)
+    target = entry.get("hostname") or host
+    print(f"{kind} config: {path}")
+    print(f"host: {host}")
+    print(
+        "connection: "
+        f"{entry.get('user', '')}@{target}:{entry.get('port', '')} "
+        f"({entry.get('ssh_mode', 'alias')})"
+    )
+    print(f"remote root: {remote_root}")
+    print(f"project folder: {project.name}")
+    print(f"remote dir: {posixpath.join(remote_root, project.name)}")
+    print(f"scheduler: {scheduler}")
+    print("remote folder name is always the local project folder name (1:1).")
+    print("next: python rgpu.py doctor")
+    return 0
+
+
 def cmd_use(args) -> int:
     project = project_path(args)
     paths = core.ensure_state_dir(project)
     data = core.read_json(paths["config"], {})
     if not isinstance(data, dict):
         data = {}
+    old = data.get("host")
     data["host"] = args.alias
+    if old and old != args.alias and not args.keep_root:
+        data.pop("remote_root", None)
     core.write_json(paths["config"], data)
     known = set(global_data().get("hosts", {})) | set(core.list_ssh_hosts())
     if args.alias not in known:
@@ -1527,12 +671,712 @@ def cmd_use(args) -> int:
             "~/.ssh/config yet",
             file=sys.stderr,
         )
+    if old and old != args.alias and not args.keep_root:
+        print(
+            "remote_root was cleared; run `rgpu setup --host "
+            f"{args.alias} --remote-root <path>` if the new host needs one.",
+            file=sys.stderr,
+        )
     print(f"project host: {args.alias}")
     return 0
 
 
-def cmd_version(args) -> int:
-    print(core.VERSION)
+def cmd_status(args) -> int:
+    project, config, paths = load(args, create=False)
+    ok, detail = core.ssh_test(config, "true", timeout=15)
+    jobs = core.read_json(paths["jobs"], {})
+    try:
+        scheduler, reason = sched.detect(config, paths["cache"])
+    except core.RgpuError as exc:
+        scheduler, reason = "none", str(exc)
+    print(f"host: {config['host']}")
+    print(f"remote: {config['remote_dir']}")
+    print(f"ssh: {'ok' if ok else 'FAIL'}")
+    if detail and not ok:
+        print(detail, file=sys.stderr)
+    print(f"scheduler: {scheduler} ({reason})")
+    print(f"jobs: {len(jobs)}")
+    return 0 if ok else 1
+
+
+def cmd_ensure(args) -> int:
+    project, config, paths = load(args, create=True)
+    ensure_remote(project, config, adopt=args.adopt)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# sync commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_push(args) -> int:
+    project, config, paths = load(args, create=not args.dry_run)
+    if not args.dry_run:
+        ensure_remote(project, config, quiet=True)
+    transport, reason = core.choose_transport(
+        config, paths["cache"], args.transport
+    )
+    if args.prune:
+        if transport != "rsync":
+            raise core.RgpuError("--prune requires --transport rsync")
+        confirm(
+            f"Delete remote files under {core.source_dir(config)} that are "
+            "not in the local project?",
+            args.yes,
+        )
+    print(f"transport: {transport} ({reason})")
+    result = sync.push(
+        project,
+        config,
+        transport,
+        dry_run=args.dry_run,
+        prune=args.prune,
+        timeout=args.timeout,
+    )
+    if result.get("stdout"):
+        print(result["stdout"].rstrip())
+    if result.get("stderr"):
+        print(result["stderr"].rstrip(), file=sys.stderr)
+    if result.get("rc", 0) != 0:
+        raise core.RgpuError(f"push failed with exit code {result['rc']}")
+    return 0
+
+
+def cmd_pull(args) -> int:
+    project, config, paths = load(args, create=False)
+    kind = sync.remote_kind(config, args.remote_path)
+    if kind == "missing":
+        raise core.RgpuError(f"remote path does not exist: {args.remote_path}")
+    basename = posixpath.basename(args.remote_path.rstrip("/")) or "artifact"
+    if args.into:
+        local = local_path_for(project, args.into)
+        if kind == "file" and local.exists() and local.is_dir():
+            local = local / basename
+    elif args.local_path:
+        local = local_path_for(project, args.local_path)
+        if kind == "file" and local.exists() and local.is_dir():
+            local = local / basename
+    elif args.remote_path.startswith(("logs/", "source/")):
+        local = (project / args.remote_path).resolve()
+    else:
+        local = (paths["artifacts"] / basename).resolve()
+
+    if local.exists() and not args.force:
+        raise core.RgpuError(
+            f"local target already exists: {local}\n"
+            "Pass --force to replace/merge it, or use --into <path>."
+        )
+
+    size = sync.remote_size(config, args.remote_path)
+    threshold = int(config.get("pull_confirm_mb") or 2048) * 1024 * 1024
+    if size > threshold:
+        confirm(
+            f"Pull {core.human_size(size)} from the server to {local}?",
+            args.yes,
+        )
+
+    transport, reason = core.choose_transport(
+        config, paths["cache"], args.transport
+    )
+    print(f"transport: {transport} ({reason})")
+    result = sync.pull(
+        config,
+        args.remote_path,
+        local,
+        transport,
+        force=args.force,
+        timeout=args.timeout,
+        manifest=args.manifest,
+    )
+    print(f"pulled: {result['target']}")
+    if args.manifest:
+        manifest_path = (
+            paths["manifests"] / f"{core.slugify(basename)}.json"
+        )
+        core.write_json(manifest_path, result.get("manifest", {}))
+        print(f"manifest: {manifest_path}")
+        comparison = result.get("manifest_comparison") or {}
+        if comparison:
+            print(f"manifest check: {comparison.get('summary')}")
+    if args.verify:
+        verification = sync.verify(config, args.remote_path, Path(result["target"]))
+        if verification.get("kind") == "file":
+            ok = verification.get("match")
+            print(f"verify: {'ok' if ok else 'MISMATCH'} (sha256/size)")
+            return 0 if ok else 1
+        if verification.get("kind") == "dir":
+            ok = verification.get("match")
+            print(f"verify: {'ok' if ok else 'MISMATCH'} (count/bytes)")
+            return 0 if ok else 1
+    return 0
+
+
+def cmd_verify(args) -> int:
+    project, config, paths = load(args, create=False)
+    if args.manifest:
+        manifest_path = local_path_for(project, args.manifest)
+        expected = core.read_json(manifest_path, {}, strict=True)
+        remote = sync.build_manifest(config, args.path)
+        comparison = sync.compare_manifests(expected, remote)
+        core.print_json(comparison)
+        return 0 if comparison["match"] else 1
+    local = (
+        local_path_for(project, args.local_path) if args.local_path else None
+    )
+    result = sync.verify(config, args.path, local)
+    core.print_json(result)
+    if result.get("kind") == "file":
+        return 0 if result.get("match") else 1
+    if result.get("kind") == "dir":
+        if result.get("local_path") is None:
+            return 2
+        return 0 if result.get("match") else 1
+    return 1
+
+
+def cmd_manifest(args) -> int:
+    project, config, paths = load(args, create=False)
+    manifest = sync.build_manifest(config, args.path)
+    if args.out:
+        path = local_path_for(project, args.out)
+    else:
+        name = core.slugify(posixpath.basename(args.path.rstrip("/")) or "manifest")
+        path = paths["manifests"] / f"{name}.json"
+    core.write_json(path, manifest)
+    print(f"manifest: {path}")
+    print(f"files: {len(manifest.get('files', {}))}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+
+
+def cmd_run(args) -> int:
+    project, config, paths = load(args, create=False)
+    cmd_args = list(args.cmd)
+    if cmd_args and cmd_args[0] == "--":
+        cmd_args = cmd_args[1:]
+    if not cmd_args:
+        raise core.RgpuError("nothing to run; pass a command")
+    command = (
+        cmd_args[0]
+        if len(cmd_args) == 1
+        else " ".join(shlex.quote(value) for value in cmd_args)
+    )
+    env_setup = (
+        args.env_setup
+        if args.env_setup is not None
+        else config.get("env_setup", "")
+    )
+    proc = core.ssh_run(
+        config,
+        command,
+        timeout=args.timeout,
+        cwd=core.source_dir(config),
+        env_setup=env_setup,
+    )
+    if args.json:
+        core.print_json(
+            {
+                "rc": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+            }
+        )
+    else:
+        if proc.stdout:
+            print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n")
+        if proc.stderr:
+            print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n",
+                  file=sys.stderr)
+    return proc.returncode
+
+
+# ---------------------------------------------------------------------------
+# jobs
+# ---------------------------------------------------------------------------
+
+
+def _save_jobs(paths: dict, jobs: dict) -> None:
+    with core.file_lock(paths["lock"]):
+        core.write_json(paths["jobs"], jobs)
+
+
+def _job_is_running(config: dict, job: dict) -> bool:
+    try:
+        return sched.status(config, job).get("state") == "running"
+    except Exception:
+        return False
+
+
+def _launch_job(
+    project: Path,
+    config: dict,
+    paths: dict,
+    name: str,
+    command: str | None,
+    script: str | None,
+    gpu: str | None,
+    scheduler: str,
+    max_hours: float,
+    options: dict,
+    env_setup: str | None = None,
+    script_sha: str = "",
+) -> dict:
+    jobs = core.read_json(paths["jobs"], {})
+    if not isinstance(jobs, dict):
+        jobs = {}
+    existing = jobs.get(name)
+    if existing and _job_is_running(config, existing):
+        raise core.RgpuError(
+            f"job {name!r} is already running; stop it or use another name"
+        )
+    if scheduler == "auto":
+        scheduler, _reason = sched.detect(config, paths["cache"])
+    if scheduler not in ("tmux", "sbatch", "k8s"):
+        raise core.RgpuError(f"unknown scheduler: {scheduler}")
+
+    if existing and existing.get("log"):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        old_log = existing["log"]
+        core.ssh_run(
+            config,
+            f"mv {core.quote(old_log)} {core.quote(old_log + '.' + stamp)} "
+            "2>/dev/null || true",
+            timeout=30,
+        )
+
+    result = sched.launch(
+        config,
+        project,
+        name,
+        command,
+        script,
+        gpu,
+        scheduler,
+        max_hours,
+        options,
+        env_setup=env_setup,
+    )
+    git = core.git_info(project)
+    job = {
+        "name": name,
+        "scheduler": result.get("scheduler", scheduler),
+        "job_id": result.get("job_id", ""),
+        "session": result.get("session", ""),
+        "host": config["host"],
+        "remote_dir": config["remote_dir"],
+        "remote_root": config["remote_root"],
+        "log": result.get("log", ""),
+        "command": command,
+        "script": script,
+        "gpu": gpu,
+        "env_setup": env_setup if env_setup is not None else config.get("env_setup", ""),
+        "max_hours": max_hours,
+        "namespace": result.get("namespace", ""),
+        "k8s_context": result.get("k8s_context", ""),
+        "sbatch_script": result.get("sbatch_script", ""),
+        "started_at": core.iso_now(),
+        "status": result.get("status", "running"),
+        "rc": result.get("rc"),
+        "tail": result.get("tail", ""),
+        "git_commit": git.get("commit", ""),
+        "git_dirty": git.get("dirty", False),
+        "command_sha256": hashlib.sha256((command or "").encode()).hexdigest(),
+        "script_sha256": script_sha,
+        "wrapper_sha256": "",
+    }
+    jobs[name] = job
+    with core.file_lock(paths["lock"]):
+        latest = core.read_json(paths["jobs"], {})
+        if not isinstance(latest, dict):
+            latest = {}
+        latest[name] = job
+        core.write_json(paths["jobs"], latest)
+    return job
+
+
+def cmd_job(args) -> int:
+    project, config, paths = load(args, create=True)
+    ensure_remote(project, config, quiet=True)
+    name = core.slugify(args.name or "")
+    if not name or name == "job":
+        raise core.RgpuError("--name is required (letters, digits, -, _)")
+
+    gpu = None
+    if args.gpu and str(args.gpu).lower() not in ("none", "cpu", "-1", "no"):
+        value = str(args.gpu).strip()
+        if not re.fullmatch(r"[0-9]+(,[0-9]+)*", value):
+            raise core.RgpuError("--gpu expects an index/list like 0 or 0,1, or none")
+        gpu = value
+
+    cmd_args = list(args.cmd)
+    if cmd_args and cmd_args[0] == "--":
+        cmd_args = cmd_args[1:]
+    if args.script and cmd_args:
+        raise core.RgpuError("use either --script or a command, not both")
+    if not args.script and not cmd_args:
+        raise core.RgpuError(
+            "nothing to run; use --script <path> or: rgpu job --name x -- <command>"
+        )
+    command = None
+    if cmd_args:
+        command = (
+            cmd_args[0]
+            if len(cmd_args) == 1
+            else " ".join(shlex.quote(value) for value in cmd_args)
+        )
+    script = None
+    if args.script:
+        raw = args.script.replace("\\", "/")
+        if re.match(r"^[A-Za-z]:/", raw):
+            raise core.RgpuError(
+                "Windows drive paths are not valid on the remote host; "
+                "use a path relative to source/ or an absolute POSIX path"
+            )
+        script = (
+            posixpath.normpath(raw)
+            if raw.startswith("/")
+            else posixpath.normpath(posixpath.join(core.source_dir(config), raw))
+        )
+
+    options = {
+        "partition": args.partition,
+        "time": args.time,
+        "sbatch_args": args.sbatch_arg,
+        "image": args.image,
+        "pvc": args.pvc,
+        "namespace": args.namespace,
+        "mount_path": args.mount_path,
+        "service_account": args.service_account,
+        "k8s_context": args.k8s_context,
+    }
+    script_sha = ""
+    if args.script:
+        local_script = project / args.script
+        if local_script.exists():
+            script_sha = core.sha256_file(local_script)
+    scheduler = args.scheduler or config.get("scheduler") or "auto"
+    job = _launch_job(
+        project,
+        config,
+        paths,
+        name,
+        command,
+        script,
+        gpu,
+        scheduler,
+        args.max_hours,
+        options,
+        env_setup=args.env_setup,
+        script_sha=script_sha,
+    )
+    print(f"job: {job['name']}")
+    print(f"scheduler: {job['scheduler']}")
+    if job.get("session"):
+        print(f"session: {job['session']}")
+    if job.get("job_id") and job.get("job_id") != job.get("session"):
+        print(f"job id: {job['job_id']}")
+    print(f"gpu: {job.get('gpu') or 'none'}")
+    print(f"log: {job.get('log')}")
+    if job.get("status") == "finished":
+        print("job finished before the 3s probe.")
+        return 0
+    if job.get("status") == "failed":
+        tail = job.get("tail") or ""
+        print(
+            "job failed within the first 3 seconds"
+            + (f" with code {job.get('rc')}" if job.get("rc") is not None else "")
+            + (":\n" + tail if tail else ""),
+            file=sys.stderr,
+        )
+        return 1
+    print("next: python rgpu.py jobs")
+    print(f"      python rgpu.py logs {name} --tail 80")
+    return 0
+
+
+def cmd_jobs(args) -> int:
+    project, config, paths = load(args, create=False)
+    jobs = core.read_json(paths["jobs"], {})
+    if not isinstance(jobs, dict):
+        jobs = {}
+    rows = []
+    changed = False
+    for name in sorted(jobs):
+        job = jobs[name]
+        try:
+            state = sched.status(config, job)
+        except core.RgpuError:
+            state = {"state": "unknown", "rc": None}
+        if state.get("state") != job.get("status"):
+            job["status"] = state.get("state")
+            changed = True
+        if state.get("rc") is not None and job.get("rc") != state.get("rc"):
+            job["rc"] = state.get("rc")
+            changed = True
+        rows.append(
+            [
+                name,
+                job.get("scheduler", "tmux"),
+                job.get("status", ""),
+                str(job.get("rc") if job.get("rc") is not None else ""),
+                job.get("gpu") or "none",
+                job.get("started_at", ""),
+                job.get("log", ""),
+            ]
+        )
+    if changed:
+        _save_jobs(paths, jobs)
+    if args.reconcile:
+        proc = core.ssh_run(
+            config,
+            "tmux ls -F '#{session_name}' 2>/dev/null || true",
+            timeout=20,
+        )
+        prefix = core.slugify(config["project_name"]) + "-"
+        known = {
+            job.get("session") for job in jobs.values() if job.get("session")
+        }
+        for session in proc.stdout.splitlines():
+            session = session.strip()
+            if session.startswith(prefix) and session not in known:
+                print(
+                    f"unregistered tmux session: {session} "
+                    "(no local job record; inspect it manually)",
+                    file=sys.stderr,
+                )
+    if args.json:
+        core.print_json(jobs)
+    else:
+        print(
+            core.format_table(
+                ["NAME", "SCHED", "STATUS", "RC", "GPU", "STARTED", "LOG"],
+                rows,
+            )
+        )
+    return 0
+
+
+def cmd_logs(args) -> int:
+    project, config, paths = load(args, create=False)
+    jobs = core.read_json(paths["jobs"], {})
+    job = jobs.get(args.name) if isinstance(jobs, dict) else None
+    if not job:
+        raise core.RgpuError(
+            f"unknown job {args.name!r}; run `rgpu jobs` or `rgpu jobs --reconcile`"
+        )
+    text = sched.logs(
+        config, job, args.tail, args.follow, args.timeout
+    )
+    if text:
+        print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+
+def cmd_stop(args) -> int:
+    project, config, paths = load(args, create=False)
+    jobs = core.read_json(paths["jobs"], {})
+    job = jobs.get(args.name) if isinstance(jobs, dict) else None
+    if not job:
+        raise core.RgpuError(f"unknown job {args.name!r}")
+    state = sched.status(config, job)
+    if state.get("state") in ("finished", "failed") and not job.get("stopped_at"):
+        print(
+            f"job already {state['state']}"
+            + (f" (rc={state.get('rc')})" if state.get("rc") is not None else "")
+        )
+        return 0
+    if state.get("state") == "stopped":
+        print("job already stopped")
+        return 0
+    confirm(f"Stop job {args.name!r}?", args.yes)
+    result = sched.stop(config, job, grace=args.grace)
+    job["status"] = result.get("state", "stopped")
+    if result.get("rc") is not None:
+        job["rc"] = result["rc"]
+    job["stopped_at"] = core.iso_now()
+    _save_jobs(paths, jobs)
+    print(f"stopped: {args.name}")
+    return 0
+
+
+def cmd_attach(args) -> int:
+    project, config, paths = load(args, create=False)
+    jobs = core.read_json(paths["jobs"], {})
+    job = jobs.get(args.name) if isinstance(jobs, dict) else None
+    if not job:
+        raise core.RgpuError(f"unknown job {args.name!r}")
+    command = sched.attach_command(config, job)
+    if not command:
+        raise core.RgpuError("this job has no attach command")
+    print(command)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# doctor / preflight
+# ---------------------------------------------------------------------------
+
+
+def _remote_probe(config: dict) -> dict:
+    command = (
+        "printf 'OS=%s\\n' \"$(uname -sr 2>/dev/null)\"; "
+        "printf 'BASH=%s\\n' \"$(command -v bash || true)\"; "
+        "printf 'TMUX=%s\\n' \"$(command -v tmux || true)\"; "
+        "printf 'SBATCH=%s\\n' \"$(command -v sbatch || true)\"; "
+        "printf 'KUBECTL=%s\\n' \"$(command -v kubectl || true)\"; "
+        "printf 'RSYNC=%s\\n' \"$(command -v rsync || true)\"; "
+        "printf 'CONDA=%s\\n' \"$(command -v conda || true)\"; "
+        "printf 'PYTHON=%s\\n' \"$(command -v python3 || command -v python || true)\"; "
+        "printf 'NVIDIA=%s\\n' \"$(command -v nvidia-smi || true)\"; "
+        "printf 'TIMEOUT=%s\\n' \"$(command -v timeout || true)\"; "
+        "printf 'SHA256=%s\\n' \"$(command -v sha256sum || true)\"; "
+        "printf 'DFH\\n'; df -h "
+        f"{core.quote(config['remote_dir'])} 2>/dev/null | tail -n +2; "
+        "printf 'DFI\\n'; df -i "
+        f"{core.quote(config['remote_dir'])} 2>/dev/null | tail -n +2; "
+        "printf 'GPU\\n'; nvidia-smi --query-gpu=index,name,memory.total,memory.free "
+        "--format=csv,noheader,nounits 2>/dev/null || true; "
+        "printf 'DIRS\\n'; ls -ld "
+        f"{core.quote(config['remote_dir'])} "
+        f"{core.quote(core.source_dir(config))} "
+        f"{core.quote(posixpath.join(config['remote_dir'], 'data'))} "
+        f"{core.quote(posixpath.join(config['remote_dir'], 'logs'))} "
+        "2>/dev/null || true; "
+        "printf 'MARKER\\n'; cat "
+        f"{core.quote(posixpath.join(config['remote_dir'], '.rgpu-remote.json'))} "
+        "2>/dev/null || true"
+    )
+    proc = core.ssh_run(config, command, timeout=60)
+    if proc.returncode != 0:
+        raise core.RgpuError(
+            "SSH probe failed: " + (proc.stderr or proc.stdout).strip()
+        )
+    values: dict[str, str] = {}
+    sections: dict[str, list[str]] = {
+        "DFH": [],
+        "DFI": [],
+        "GPU": [],
+        "DIRS": [],
+        "MARKER": [],
+    }
+    current = ""
+    for line in proc.stdout.splitlines():
+        if line in sections:
+            current = line
+            continue
+        if current:
+            sections[current].append(line)
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip()
+    return {"values": values, "sections": sections}
+
+
+def _doctor_rows(config: dict) -> list[list[str]]:
+    rows = [
+        ["local ssh", core.which("ssh") or "MISSING", "ok" if core.which("ssh") else "FAIL"],
+        ["local tar", core.which("tar") or "MISSING", "ok" if core.which("tar") else "warn"],
+        ["local rsync", core.which("rsync") or "MISSING", "ok" if core.which("rsync") else "warn"],
+        ["local ssh-keygen", core.which("ssh-keygen") or "MISSING", "ok" if core.which("ssh-keygen") else "warn"],
+        ["local kubectl", core.which("kubectl") or "MISSING", "ok" if core.which("kubectl") else "warn"],
+        ["local paramiko", "installed" if importlib.util.find_spec("paramiko") else "missing", "ok" if importlib.util.find_spec("paramiko") else "warn"],
+    ]
+    probe = _remote_probe(config)
+    values = probe["values"]
+    for key, label in (
+        ("OS", "remote OS"),
+        ("BASH", "remote bash"),
+        ("TMUX", "remote tmux"),
+        ("SBATCH", "remote sbatch"),
+        ("KUBECTL", "remote kubectl"),
+        ("RSYNC", "remote rsync"),
+        ("CONDA", "remote conda"),
+        ("PYTHON", "remote python"),
+        ("NVIDIA", "remote nvidia-smi"),
+        ("TIMEOUT", "remote timeout"),
+        ("SHA256", "remote sha256sum"),
+    ):
+        value = values.get(key, "")
+        rows.append([label, value or "MISSING", "ok" if value else "warn"])
+    for line in probe["sections"]["GPU"]:
+        if line.strip():
+            rows.append(["GPU", line.strip(), "ok"])
+    for line in probe["sections"]["DIRS"]:
+        if line.strip():
+            parts = line.split()
+            value = f"{parts[0]} {parts[-1]}" if len(parts) >= 2 else line.strip()
+            rows.append(["remote dir", value, "ok"])
+    for line in probe["sections"]["DFH"]:
+        if line.strip():
+            rows.append(["disk", line.strip(), "info"])
+    for line in probe["sections"]["DFI"]:
+        if line.strip():
+            rows.append(["inodes", line.strip(), "info"])
+    if probe["sections"].get("MARKER"):
+        rows.append(["marker", "present", "ok"])
+    else:
+        rows.append(["marker", "missing", "warn"])
+    return rows
+
+
+def cmd_doctor(args) -> int:
+    project, config, paths = load(args, create=False)
+    try:
+        rows = _doctor_rows(config)
+    except core.RgpuError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(core.format_table(["ITEM", "VALUE", "STATUS"], rows))
+    return 0
+
+
+def cmd_preflight(args) -> int:
+    project, config, paths = load(args, create=True)
+    ensure_remote(project, config, quiet=True)
+    try:
+        rows = _doctor_rows(config)
+    except core.RgpuError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(core.format_table(["ITEM", "VALUE", "STATUS"], rows))
+    if args.smoke:
+        name = f"preflight-{int(time.time())}"
+        scheduler = args.scheduler or config.get("scheduler") or "auto"
+        job = _launch_job(
+            project,
+            config,
+            paths,
+            name,
+            args.smoke,
+            None,
+            None,
+            scheduler,
+            0,
+            {},
+        )
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            state = sched.status(config, job)
+            if state.get("state") != "running":
+                break
+            time.sleep(2)
+        state = sched.status(config, job)
+        if state.get("state") == "finished" and state.get("rc") == 0:
+            print("preflight: ok")
+            return 0
+        text = sched.logs(config, job, 80, False, 30)
+        print(text, file=sys.stderr)
+        print(
+            f"preflight: FAILED ({state.get('state')}, rc={state.get('rc')})",
+            file=sys.stderr,
+        )
+        return 1
+    print("preflight: checks passed (no smoke command; pass --smoke \"...\")")
     return 0
 
 
@@ -1544,7 +1388,7 @@ def cmd_version(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rgpu",
-        description="Keep code local, run GPU training and dataset downloads on a remote server.",
+        description="Keep code local, run GPU jobs on a remote Linux server.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     common = argparse.ArgumentParser(add_help=False)
@@ -1564,11 +1408,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user")
     p.add_argument("--identity-file")
     p.add_argument("--password-env", default="RGPU_PASSWORD")
+    p.add_argument("--accept-new-host-key", action="store_true")
+    p.add_argument("--trust-host-key", default="")
     p.add_argument("--ssh-mode", choices=["alias", "direct"])
     p.add_argument("--no-ssh-config", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--remote-root")
     p.add_argument("--transport", choices=["auto", "rsync", "tar"], default=None)
+    p.add_argument("--scheduler", choices=["auto", "tmux", "sbatch", "k8s"], default=None)
+    p.add_argument("--env-setup", default=None, help="shell snippet run before commands")
     p.add_argument("--gitignore", action="store_true", help="append .rgpu/ to .gitignore")
     p.add_argument(
         "--global",
@@ -1578,9 +1426,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--yes", action="store_true")
 
-    add("open", cmd_open, "start or reuse the persistent SSH session")
-    add("close", cmd_close, "stop the persistent SSH session (tmux jobs keep running)")
-    add("status", cmd_status, "show session status")
+    add("status", cmd_status, "show host, SSH and scheduler status")
     add("ensure", cmd_ensure, "create the same-named remote workdir").add_argument(
         "--adopt", action="store_true", help="adopt an existing non-empty dir"
     )
@@ -1590,40 +1436,64 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--transport", choices=["auto", "rsync", "tar"])
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--prune", action="store_true", help="rsync --delete (requires --yes)")
+    p.add_argument("--timeout", type=int, default=3600)
     p.add_argument("--yes", action="store_true")
 
     p = add("pull", cmd_pull, "pull a remote artifact or result directory")
     p.add_argument("remote_path")
     p.add_argument("local_path", nargs="?")
+    p.add_argument("--into", help="local destination (overrides local_path)")
     p.add_argument("--transport", choices=["auto", "rsync", "tar"])
+    p.add_argument("--force", action="store_true", help="replace/merge an existing target")
+    p.add_argument("--manifest", action="store_true", help="verify a remote manifest")
     p.add_argument("--verify", action="store_true", default=True)
+    p.add_argument("--timeout", type=int, default=3600)
     p.add_argument("--yes", action="store_true")
 
-    p = add("verify", cmd_verify, "verify a remote artifact (size/sha256)")
+    p = add("verify", cmd_verify, "verify a remote artifact (size/sha256/count)")
     p.add_argument("path")
     p.add_argument("--local-path")
+    p.add_argument("--manifest", help="compare against a manifest JSON")
 
-    p = add("run", cmd_run, "run a short command in the persistent shell")
+    p = add("manifest", cmd_manifest, "build a remote path/size/sha256 manifest")
+    p.add_argument("path")
+    p.add_argument("--out")
+
+    p = add("run", cmd_run, "run one self-contained command over a short SSH call")
+    p.add_argument("--timeout", type=float, default=120)
+    p.add_argument("--env-setup", default=None)
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
-    p.add_argument("--timeout", type=float, default=120)
 
-    p = add("wait", cmd_wait, "wait for a previously timed-out command")
-    p.add_argument("id", type=int)
-    p.add_argument("--timeout", type=float, default=120)
-
-    p = add("job", cmd_job, "launch a detached tmux job")
+    p = add("job", cmd_job, "launch a long job on tmux, sbatch or k8s")
     p.add_argument("--name", required=True)
+    p.add_argument(
+        "--scheduler",
+        choices=["auto", "tmux", "sbatch", "k8s"],
+        default=None,
+    )
     p.add_argument(
         "--gpu",
         default=None,
         help="CUDA_VISIBLE_DEVICES value like 0 or 0,1; omit or use none for no pin",
     )
     p.add_argument("--script", help="script path relative to source/ or absolute")
+    p.add_argument("--max-hours", type=float, default=0)
+    p.add_argument("--env-setup", default=None)
+    p.add_argument("--partition", help="Slurm partition")
+    p.add_argument("--time", help="Slurm time limit (e.g. 4:00:00)")
+    p.add_argument("--sbatch-arg", action="append", default=[], help="raw sbatch directive")
+    p.add_argument("--image", help="Kubernetes container image")
+    p.add_argument("--pvc", help="Kubernetes PVC name")
+    p.add_argument("--namespace", default="default")
+    p.add_argument("--mount-path", help="container path for the project directory")
+    p.add_argument("--service-account")
+    p.add_argument("--k8s-context")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
 
     p = add("jobs", cmd_jobs, "list jobs and status")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--reconcile", action="store_true", help="report unregistered tmux sessions")
 
     p = add("logs", cmd_logs, "show a job log")
     p.add_argument("name")
@@ -1633,10 +1503,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("stop", cmd_stop, "stop a job")
     p.add_argument("name")
+    p.add_argument("--grace", type=int, default=10)
     p.add_argument("--yes", action="store_true")
 
-    p = add("attach", cmd_attach, "print the ssh command to attach to a tmux job")
+    p = add("attach", cmd_attach, "print the command to attach to a job")
     p.add_argument("name")
+
+    p = add("preflight", cmd_preflight, "check host, tools, disks and optionally smoke-test")
+    p.add_argument("--smoke", help="command to run as a smoke job")
+    p.add_argument("--timeout", type=float, default=300)
+    p.add_argument("--scheduler", choices=["auto", "tmux", "sbatch", "k8s"], default=None)
 
     host_parser = sub.add_parser("host", help="manage server connections")
     host_sub = host_parser.add_subparsers(dest="host_command", required=True)
@@ -1659,6 +1535,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user")
     p.add_argument("--identity-file")
     p.add_argument("--password-env", default="RGPU_PASSWORD")
+    p.add_argument("--accept-new-host-key", action="store_true")
+    p.add_argument("--trust-host-key", default="")
     p.add_argument("--ssh-mode", choices=["alias", "direct"])
     p.add_argument("--no-ssh-config", action="store_true")
     p.add_argument("--remote-root")
@@ -1674,8 +1552,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("use", cmd_use, "select a host for this project")
     p.add_argument("alias")
+    p.add_argument("--keep-root", action="store_true")
 
-    add("version", cmd_version, "print version")
+    add("version", lambda args: (print(core.VERSION), 0)[1], "print version")
     return parser
 
 
@@ -1695,6 +1574,9 @@ def main(argv: list[str] | None = None) -> int:
     except subprocess.TimeoutExpired as exc:
         print(f"ERROR: timed out: {exc}", file=sys.stderr)
         return 124
+    except OSError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
 

@@ -25,7 +25,16 @@ class SkillSmokeTest(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for command in ("host", "setup", "push", "job", "logs", "pull"):
+        for command in (
+            "host",
+            "setup",
+            "push",
+            "job",
+            "logs",
+            "pull",
+            "preflight",
+            "manifest",
+        ):
             self.assertIn(command, proc.stdout)
 
     def test_installer_dry_run(self) -> None:

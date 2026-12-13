@@ -18,7 +18,8 @@ Legacy `~/.config/opencode/rgpu.json` is read automatically for migration.
       "user": "root",
       "identity_file": "C:/Users/me/.ssh/id_ed25519_rgpu_gpu2",
       "ssh_mode": "alias",
-      "remote_root": "/root/work"
+      "remote_root": "/data/work",
+      "fingerprint": "SHA256:..."
     }
   },
   "default_host": "gpu2"
@@ -30,7 +31,7 @@ Project selection: `<project>/.rgpu/config.json`
 ```json
 {
   "host": "gpu2",
-  "remote_root": "/root/work"
+  "remote_root": "/data/work"
 }
 ```
 
@@ -53,7 +54,7 @@ the chosen one. Statuses:
 - `FAIL` — no working key/agent; configure it (below).
 - `ssh-config` — known only from `~/.ssh/config`; test it before use.
 
-If the user already has a working host, select it and configure the project:
+If the user already has a working host:
 
 ```powershell
 python $R use <alias>
@@ -82,7 +83,7 @@ Ask the user for these details in chat (never for the password):
 - hostname or IP
 - port (default 22)
 - username
-- remote root (e.g. `/root/work`)
+- remote root (e.g. `/data/work`)
 
 Then:
 
@@ -95,7 +96,7 @@ python $R host add `
   --port 22 `
   --user root `
   --identity-file C:\Users\me\.ssh\my_key `
-  --remote-root /root/work
+  --remote-root /data/work
 ```
 
 The command tests the key, optionally writes a `~/.ssh/config` block, and
@@ -103,9 +104,9 @@ stores the host entry.
 
 ### Case B: only a password is available
 
-Use the agent's private secret input to set `RGPU_PASSWORD`, or run the
-command in a terminal where `rgpu` can prompt with `getpass`. Never paste the
-password into chat. Run:
+Set `RGPU_PASSWORD` through the agent's private secret input, or run the command
+in a terminal where `rgpu` can prompt with `getpass`. Never paste the password
+into chat.
 
 ```powershell
 python $R host add `
@@ -113,36 +114,32 @@ python $R host add `
   --hostname 203.0.113.12 `
   --port 22 `
   --user root `
-  --remote-root /root/work
+  --remote-root /data/work `
+  --accept-new-host-key
 ```
 
 What `host add` does:
 
 1. Generates `~/.ssh/id_ed25519_rgpu_<alias>` if no `--identity-file` is given
    (no passphrase; `ssh-keygen`).
-2. Connects with the password via `paramiko` (one time) and appends the public
-   key to the remote `~/.ssh/authorized_keys` with `chmod 700/600`.
-3. Writes a marked `~/.ssh/config` block (unless `--no-ssh-config` or
+2. Runs `ssh-keyscan` and prints the server's SHA256 host-key fingerprint.
+   With `--trust-host-key SHA256:...` it must match; with
+   `--accept-new-host-key` it is explicit TOFU; in a TTY it asks.
+3. Appends the host key to `~/.ssh/known_hosts` **before** sending a password.
+4. Connects with `paramiko` (`load_system_host_keys` + `RejectPolicy`) and
+   appends the public key to `~/.ssh/authorized_keys` with `chmod 700/600`.
+5. Writes a marked `~/.ssh/config` block (unless `--no-ssh-config` or
    `--ssh-mode direct`), backing up the old config.
-4. Tests passwordless SSH.
-5. Detects `$HOME` and stores the host entry in `rgpu.json`.
+6. Tests passwordless SSH and detects `$HOME`; stores the host entry.
 
-The password is read from the environment and is never written to a file, a
-log or the chat. After this, `rgpu` and plain `ssh <alias>` work without a
-password.
+The password is read from the environment or a prompt and is never written to a
+file, a log or the chat. After this, `rgpu` and plain `ssh <alias>` work without
+a password.
 
-Agent invocation:
-
-```text
-action: secret.run
-program: <python that runs rgpu>
-args: [<skill>/scripts/rgpu.py, host, add, --alias, <alias>,
-       --hostname, <host>, --port, <port>, --user, <user>,
-       --remote-root, <path>]
-inputs: [{ env: "RGPU_PASSWORD", label: "服务器密码" }]
-```
-
-The password goes in the private input, never in `args` or chat.
+Agent invocation: run `rgpu host add ...` with the password supplied through the
+agent's private secret input as `RGPU_PASSWORD`. If the agent has no secret
+tool, run the command in a terminal and let it prompt. The password goes in the
+private input, never in `args` or chat.
 
 ## Alias vs direct mode
 
@@ -158,23 +155,17 @@ The password goes in the private input, never in `args` or chat.
 python $R use gpu2
 ```
 
-This only writes `"host": "gpu2"` into the project's `.rgpu/config.json`.
-Connection details and defaults remain in the global registry. After switching,
-run `rgpu setup --host gpu2 --remote-root <path>` to refresh any
-project-specific paths that belonged to the old host.
-
-To switch back:
-
-```powershell
-python $R use gpu1
-```
+This writes `"host": "gpu2"` into the project's `.rgpu/config.json`. If the
+host changes and `--keep-root` is not passed, `remote_root` is cleared so the
+new host's root is used; run `rgpu setup --host gpu2 --remote-root <path>` to
+set one.
 
 ## Add an existing `~/.ssh/config` alias
 
 If the alias is already in `~/.ssh/config` and works:
 
 ```powershell
-python $R host add --alias gpu2 --force --remote-root /root/work
+python $R host add --alias gpu2 --force --remote-root /data/work
 ```
 
 `host add` reads hostname/user/port/key via `ssh -G <alias>` and tests the
@@ -198,7 +189,7 @@ The command backs up `~/.ssh/config` before editing. It will not remove a
 ## Global default for all projects
 
 ```powershell
-python $R setup --global --host gpu2 --remote-root /root/work --yes
+python $R setup --global --host gpu2 --remote-root /data/work --yes
 ```
 
 This writes `default_host` and the host entry to the global registry. Each
@@ -207,10 +198,9 @@ project still gets its own `.rgpu/` state and its own remote folder name.
 ## Security notes
 
 - The password is only used for the one-time key install. It is not stored.
-- The generated key has no passphrase by default. If the user wants one, they
-  should use their own key with `--identity-file` and an ssh-agent.
-- The first connection accepts the server host key (paramiko `AutoAddPolicy`,
-  then `StrictHostKeyChecking=accept-new`) and prints its SHA256 fingerprint.
-  Verify it against the provider/console when the host is rented.
+- A new host key is scanned and must be accepted explicitly; the password is
+  not sent before that.
+- The generated key has no passphrase by default. If the user wants one, use
+  their own key with `--identity-file` and an ssh-agent.
 - `~/.ssh/config` is backed up before any edit.
 - Do not put the password in a normal `rgpu run` command; it is logged.

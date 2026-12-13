@@ -5,8 +5,8 @@
 ### 代码留在本地，GPU 任务放到远端。
 
 一个通用的 **Agent Skill**：让 Claude Code、Codex、Cursor、Gemini CLI 或
-OpenCode 变成你的远程 GPU 操作员——一条持久 SSH、可断线的 tmux 任务、
-只同步代码、日志随时可读。
+OpenCode 变成你的远程 GPU 操作员——短 SSH 命令、可断线的
+**tmux / Slurm / Kubernetes** 任务、只同步代码、日志随时可读。
 
 <p align="center">
   <img src="assets/banner.svg" alt="rgpu — 代码留在本地，GPU 任务放到远端" width="100%">
@@ -33,7 +33,8 @@ OpenCode 变成你的远程 GPU 操作员——一条持久 SSH、可断线的 t
 
 - **代码留在本地**，需要时推送；
 - **数据集和 checkpoint 留在远端**；
-- agent 拥有**一条持久 shell**和**可断线的后台任务**，而不是一次次 SSH；
+- 每条命令都是**一次短 SSH**，环境显式声明；
+- 长任务交给 **tmux、Slurm 或 Kubernetes**，不依赖笔记本；
 - 环境、选卡、输出目录由**项目自己决定**。
 
 ## 使用效果
@@ -44,20 +45,20 @@ OpenCode 变成你的远程 GPU 操作员——一条持久 SSH、可断线的 t
 Agent: rgpu host test gpu2              ✓ 免密可用
        rgpu setup --remote-root /data/work
        rgpu push                        ✓ 42 个文件，tar over ssh
-       rgpu job --name exp1 --gpu 0 -- "python train.py"
+       rgpu job --name exp1 --scheduler tmux --gpu 0 -- "python train.py"
        rgpu logs exp1 --follow --timeout 120
        ... 12 分钟后：__RGP_EXIT__ 0
-       rgpu pull outputs/exp1 --yes
+       rgpu pull outputs/exp1 --manifest --yes
 ```
 
 ## 和普通远程流程的区别
 
 | | 普通做法 | 使用 `rgpu` |
 |---|---|---|
-| Shell 状态 | 每次 `ssh` 都从零开始 | 一条 SSH 子进程保留 `cd`、export、环境激活 |
-| 长任务 | `nohup` + 祈祷 | tmux 后台任务、日志、权威退出码 |
+| Shell 状态 | 每次 `ssh` 都从零开始 | 每条命令自包含；`env_setup` 显式激活环境 |
+| 长任务 | `nohup` + 祈祷 | tmux、`sbatch` 或 Kubernetes Job |
 | 代码同步 | `scp -r` 全部 | 只推代码、`.rgpuignore`、tar 或 rsync |
-| 断线 | 任务随笔记本一起死 | tmux 继续跑，daemon 自动重连 |
+| 断线 | 任务随笔记本一起死 | 调度器继续跑，重连只是下一次短 SSH |
 | 项目语义 | 被工具写死 | conda/uv/venv、选卡、输出布局都归你 |
 | Agent 集成 | 复制粘贴命令 | 标准 `SKILL.md`，agent 自动加载 |
 
@@ -68,12 +69,12 @@ flowchart LR
     A["你的 Agent<br/>Claude Code · Codex · Cursor · OpenCode"] --> B["rgpu CLI"]
     B --> C["本地项目<br/>代码的唯一来源"]
 
-    B <-->|"一条持久 SSH<br/>keep-alive + 自动重连"| D["远端 Linux 服务器"]
+    B <-->|"每条命令一次短 SSH"| D["远端 Linux 服务器"]
 
     subgraph R["远端项目"]
         E["source/<br/>同步的代码"] --- F["data/<br/>数据集"]
         E --- G["logs/&lt;job&gt;.log"]
-        H["tmux 任务"] --> G
+        H["tmux / sbatch / k8s"] --> G
     end
 
     D --- R
@@ -141,20 +142,20 @@ python $R host test gpu2
 python $R use gpu2
 python $R setup --host gpu2 --remote-root /data/work --yes --gitignore
 
-# 2. 检查并打开持久 shell
+# 2. 检查主机和调度器
+python $R status
 python $R doctor
 python $R ensure
-python $R open
 
 # 3. 推代码、跑任务
 python $R push
-python $R job --name exp1 --gpu 0 -- "python train.py --config configs/exp1.yaml"
+python $R job --name exp1 --scheduler tmux --gpu 0 -- "python train.py --config configs/exp1.yaml"
 
 # 4. 看日志、拉产物、校验
 python $R jobs
 python $R logs exp1 --follow --timeout 120
-python $R pull outputs/exp1 --yes
-python $R verify outputs/exp1/metrics.json
+python $R pull outputs/exp1 --manifest --yes
+python $R verify outputs/exp1 --local-path .rgpu/artifacts/exp1
 ```
 
 如果还没有配置免密：
@@ -162,12 +163,14 @@ python $R verify outputs/exp1/metrics.json
 ```powershell
 # 在 agent 的私密输入里设置 RGPU_PASSWORD，
 # 或者在终端运行，让 rgpu 用 getpass 提示输入。
+# 新主机的 host key 必须显式接受。
 python $R host add --alias gpu2 --hostname 203.0.113.10 --port 22 `
-  --user root --remote-root /data/work
+  --user root --remote-root /data/work --accept-new-host-key
 ```
 
-`host add` 会生成密钥、安装一次、写入带 marker 的 `~/.ssh/config`，然后
-测试免密。密码不会保存。
+`host add` 会先扫描 host key、打印 SHA256 指纹，再安装密钥、写入带 marker
+的 `~/.ssh/config`，最后测试免密。密码不会保存，也不会在 host key 被接受
+之前发送。
 
 ## 命令
 
@@ -177,33 +180,47 @@ python $R host add --alias gpu2 --hostname 203.0.113.10 --port 22 `
 | `rgpu host test <alias>` | 测试单台主机的免密 SSH |
 | `rgpu host add ...` | 注册主机；可用密码安装密钥 |
 | `rgpu use <alias>` | 为当前项目选择主机 |
-| `rgpu setup` | 写入 `.rgpu/config.json`（host、remote root、transport） |
-| `rgpu doctor` | 报告 SSH、工具、GPU、磁盘和三个顶层目录 |
+| `rgpu setup` | 写入 `.rgpu/config.json`（host、remote root、transport、scheduler） |
+| `rgpu status` | 显示主机、SSH 和调度器状态 |
+| `rgpu doctor` | 报告本地/远端工具、GPU、磁盘和三个顶层目录 |
 | `rgpu ensure` | 创建同名远端项目目录 |
 | `rgpu push` | 把代码同步到 `source/`（tar 或 rsync） |
-| `rgpu run "cmd"` | 在持久 shell 里跑短命令 |
-| `rgpu job --name x -- "cmd"` | 启动 tmux 后台任务 |
-| `rgpu job --name x --script run.sh` | 在 tmux 里运行项目脚本 |
+| `rgpu run "cmd"` | 一次短 SSH 命令，带 `env_setup` |
+| `rgpu job --name x -- "cmd"` | 在 tmux、sbatch 或 k8s 上跑长任务 |
+| `rgpu job --name x --script run.sh` | 在调度器上运行项目脚本 |
 | `rgpu jobs` / `rgpu logs x` | 查看任务 / 读取或跟随日志 |
-| `rgpu stop x` / `rgpu attach x` | 停止任务 / 打印手动 attach 的 SSH 命令 |
+| `rgpu stop x` / `rgpu attach x` | 停止任务 / 打印手动 attach 命令 |
 | `rgpu pull <path>` / `rgpu verify <path>` | 拉取产物 / 校验大小和 sha256 |
-| `rgpu close` | 关闭控制连接；tmux 任务继续运行 |
+| `rgpu manifest <path>` | 生成远端 path/size/sha256 manifest |
+| `rgpu preflight` | 运行 doctor 检查，可选 smoke 任务 |
 
-`rgpu job --gpu 0`（或 `0,1`）只设置 `CUDA_VISIBLE_DEVICES`，不会替你挑卡。
-先看 `nvidia-smi`，再决定用哪张。
+`rgpu job --gpu 0`（或 `0,1`）在 tmux 下设置 `CUDA_VISIBLE_DEVICES`，在
+Slurm 下加 `--gres=gpu:<count>`，在 Kubernetes 下设置 `nvidia.com/gpu`。
+它不会替你挑卡，先看 `nvidia-smi` 再决定。
+
+## 调度器
+
+| 调度器 | 适用场景 | 运行方式 |
+|---|---|---|
+| `tmux` | 普通 Linux GPU 服务器 | `tmux new-session -d`，日志 + `__RGP_EXIT__` |
+| `sbatch` | Slurm 集群 | `sbatch --parsable`、`sacct`/`squeue`、`scancel` |
+| `k8s` | Kubernetes 集群 | 本地 `kubectl apply` 一个 `batch/v1` Job |
+
+`auto` 优先 `sbatch`，其次 `tmux`。Kubernetes 必须显式选择，因为需要
+`--image` 和 `--pvc`。
 
 ## 项目语义由你决定
 
-`rgpu` 刻意不假设框架、环境管理器、GPU 厂商或输出布局。
+`rgpu` 刻意不假设框架、环境管理器、GPU 厂商、调度器或输出布局。
 
 | 工具不决定 | 你来决定 |
 |---|---|
-| conda / uv / venv / docker | 把激活命令写进命令或 `--script` |
+| conda / uv / venv / docker | 把激活写进 `env_setup` 或 `--script` |
 | 哪张卡空闲 | 读 `nvidia-smi`，再传 `--gpu` |
 | checkpoint 放哪 | `outputs/`、`runs/`、`checkpoints/` 都行 |
 | checkpoint 是否有效 | 自己跑 `torch.load` 或验证脚本 |
 | 数据集怎么下载 | `hf`、`git`、`curl` 或项目脚本 |
-| 调度器 | 直连 SSH；用 `rgpu run "sbatch ..."` 提交 Slurm |
+| 调度器 | `tmux`、`sbatch`、`k8s` 或 `auto` |
 
 ## 支持的 agent
 
@@ -222,21 +239,30 @@ python $R host add --alias gpu2 --hostname 203.0.113.10 --port 22 `
 
 - SSH 密码只用于**一次性安装密钥**，来自 `RGPU_PASSWORD` 或交互式
   `getpass`，不会写入注册表、日志或聊天记录。
-- 首次连接会打印服务器 host key 指纹；租用机器时请与供应商控制台核对。
+- 新主机的 host key 先用 `ssh-keyscan` 扫描，必须显式接受
+  （`--trust-host-key <sha256>` 或 `--accept-new-host-key`）；接受之前不会
+  发送密码。
+- 项目级 `.rgpu/config.json` 可以设置 `env_setup`，但**不能**设置
+  `ssh_args`/`ssh_extra_args`；克隆下来的仓库无法注入 `ProxyCommand`。
 - `data/`、`logs/`、`.git/`、`.rgpu/`、虚拟环境、缓存、`.env*`、`*.pem`、
   `*.key` 默认不会推送。
-- `stop`、`push --prune`、删除远端文件、大文件拉取都会要求确认。
+- `stop`、`push --prune`、`--force` 覆盖、删除远端文件、大文件拉取都会要求
+  确认。
 - skill 执行的是 agent 写出的命令；在共享机器上运行前请先检查。
 
 ## 常见问题
 
 **必须用 NVIDIA / CUDA / PyTorch 吗？**
 不用。只有存在 `nvidia-smi` 时 `doctor` 才报告 GPU；`--gpu` 是可选的，
-只设置 `CUDA_VISIBLE_DEVICES`。纯 CPU 和 AMD 主机也能用。
+只设置调度器的设备请求。纯 CPU 和 AMD 主机也能用。
 
-**支持 Slurm 吗？**
-它是直连 SSH 的运行器，不是调度器。用 `rgpu run "sbatch train.sbatch"`
-提交，再用 `rgpu run "squeue -u $USER"` 查看。不要在 Slurm 登录节点直接训练。
+**有持久 shell 吗？**
+没有。每条 `rgpu run` 都是一次短 SSH。把激活写进 `env_setup` 或命令/脚本。
+这是刻意的：断线不会留下一个带着旧状态的隐藏 shell。
+
+**支持 Slurm 和 Kubernetes 吗？**
+支持。`--scheduler sbatch` 提交 batch 脚本，用 `sacct`/`squeue`/`scancel`
+管理；`--scheduler k8s` 用本地 `kubectl` 创建 `batch/v1` Job。
 
 **Windows 能用吗？**
 能。Windows 用 tar over SSH；Linux/macOS/WSL 优先用 rsync。
@@ -249,8 +275,9 @@ python $R host add --alias gpu2 --hostname 203.0.113.10 --port 22 `
 远端项目的 `data/`。默认不会推送或拉取。
 
 **和 `remote-gpu-trainer` 有什么区别？**
-那个项目面向按小时租用的云 GPU（计费、spot、销毁）；`rgpu` 面向你已经
-拥有的固定服务器。断点续训、smoke test、日志校验的思路参考了它。
+那个项目面向租用/云 GPU 的完整实验生命周期，包括计费、spot、销毁和科学
+验证；`rgpu` 是你已有服务器的控制面：短 SSH、同步、调度器任务、日志和
+产物 custody。
 
 **不通过 agent，能单独用 CLI 吗？**
 可以。`scripts/rgpu.py` 是独立的 Python CLI，不强制依赖第三方包。

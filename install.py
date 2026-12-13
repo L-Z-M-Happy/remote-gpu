@@ -110,6 +110,14 @@ def install_one(target: Path, args) -> None:
                 f"target already exists: {target}\n"
                 "Re-run with --force to replace it."
             )
+        if (
+            not target.is_symlink()
+            and target.is_dir()
+            and not (target / "SKILL.md").exists()
+        ):
+            raise SystemExit(
+                f"refusing to replace {target}: no SKILL.md found"
+            )
         if not args.dry_run:
             remove_path(target)
 

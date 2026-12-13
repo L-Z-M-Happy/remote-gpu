@@ -8,6 +8,7 @@ works with the user's existing Python (no pip install required).
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as _dt
 import hashlib
 import json
@@ -18,10 +19,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 STATE_DIRNAME = ".rgpu"
 
 DEFAULT_IGNORE = [
@@ -66,12 +68,24 @@ DEFAULT_CONFIG = {
     "remote_root": "",
     "project_name": "",
     "remote_dir": "",
+    "project_id": "",
     "transport": "auto",
+    "scheduler": "auto",
+    "env_setup": "",
     "pull_confirm_mb": 2048,
-    "reconnect_minutes": 10,
-    "idle_timeout_minutes": 720,
     "ssh_args": list(DEFAULT_SSH_ARGS),
 }
+
+SAFE_PROJECT_KEYS = {
+    "host",
+    "remote_root",
+    "transport",
+    "scheduler",
+    "env_setup",
+    "project_id",
+    "pull_confirm_mb",
+}
+SCHEDULERS = ("auto", "tmux", "sbatch", "k8s")
 
 
 class RgpuError(RuntimeError):
@@ -112,23 +126,76 @@ def quote(value: str) -> str:
     return shlex.quote(str(value))
 
 
-def read_json(path: Path, default):
+def read_json(path: Path, default, strict: bool = False):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise ConfigError(f"{path} is not valid JSON: {exc}")
+        try:
+            backup = path.with_name(
+                f"{path.name}.corrupt-{int(time.time())}"
+            )
+            path.rename(backup)
+            stderr(f"warning: ignored corrupt {path}; moved to {backup}")
+        except Exception:
+            stderr(f"warning: ignored corrupt {path}")
         return default
 
 
 def write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
     )
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    """Best-effort cross-process lock for a small state file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    try:
+        handle.seek(0)
+        if not handle.read(1):
+            handle.write("0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        handle.close()
 
 
 def state_paths(project: Path) -> dict[str, Path]:
@@ -136,11 +203,12 @@ def state_paths(project: Path) -> dict[str, Path]:
     return {
         "dir": root,
         "config": root / "config.json",
-        "session": root / "session.json",
         "jobs": root / "jobs.json",
         "cache": root / "cache.json",
-        "daemon_log": root / "daemon.log",
+        "lock": root / "lock",
         "logs": root / "logs",
+        "manifests": root / "manifests",
+        "artifacts": root / "artifacts",
         "exclude": root / "rsync-exclude.txt",
     }
 
@@ -149,6 +217,8 @@ def ensure_state_dir(project: Path) -> dict[str, Path]:
     paths = state_paths(project)
     paths["dir"].mkdir(parents=True, exist_ok=True)
     paths["logs"].mkdir(parents=True, exist_ok=True)
+    paths["manifests"].mkdir(parents=True, exist_ok=True)
+    paths["artifacts"].mkdir(parents=True, exist_ok=True)
     return paths
 
 
@@ -231,15 +301,13 @@ def load_config(project: Path) -> dict:
     project = Path(project).resolve()
     paths = state_paths(project)
     global_data = migrate_global_config(load_global_config())
-    project_data = read_json(paths["config"], {})
+    project_data = read_json(paths["config"], {}, strict=True)
     if not isinstance(project_data, dict):
-        project_data = {}
+        raise ConfigError(f"{paths['config']} must contain a JSON object")
 
     hosts: dict[str, dict] = {}
     if isinstance(global_data.get("hosts"), dict):
         hosts.update(global_data["hosts"])
-    if isinstance(project_data.get("hosts"), dict):
-        hosts.update(project_data["hosts"])
 
     selected = (
         project_data.get("host")
@@ -260,31 +328,27 @@ def load_config(project: Path) -> dict:
     config["hosts"] = hosts
     config["default_host"] = global_data.get("default_host", "")
 
-    # Global top-level defaults.
+    # Global top-level defaults. SSH options here are user-controlled and trusted.
     for key, value in global_data.items():
         if key in ("hosts", "default_host", "host", "project_name", "remote_dir"):
             continue
-        if key == "ssh_args" and isinstance(value, list):
+        if key in ("ssh_args", "ssh_extra_args") and isinstance(value, list):
             config[key] = list(value)
-        else:
+        elif key in SAFE_PROJECT_KEYS or key == "ssh_extra_args":
             config[key] = value
 
-    # Host entry overrides global defaults.
+    # Host entry overrides global defaults; this is also trusted user config.
     for key, value in entry.items():
         if key == "alias":
             continue
-        if key == "ssh_args" and isinstance(value, list):
+        if key in ("ssh_args", "ssh_extra_args") and isinstance(value, list):
             config[key] = list(value)
         else:
             config[key] = value
 
-    # Project config overrides the host entry.
+    # Project config is repository-controlled: only safe, non-executable keys.
     for key, value in project_data.items():
-        if key in ("hosts", "project_name", "remote_dir"):
-            continue
-        if key == "ssh_args" and isinstance(value, list):
-            config[key] = list(value)
-        else:
+        if key in SAFE_PROJECT_KEYS:
             config[key] = value
 
     config["host"] = selected
@@ -306,18 +370,39 @@ def load_config(project: Path) -> dict:
 
 
 def validate_config(config: dict) -> None:
-    if not config.get("host"):
+    host = str(config.get("host") or "")
+    if not host:
         raise ConfigError(
             "no host selected. Run `rgpu host add ...` then `rgpu use <alias>`, "
             "or `rgpu setup --host <alias> --remote-root <path>`."
         )
-    if not config.get("remote_root"):
+    if host.startswith("-") or any(ch.isspace() for ch in host):
+        raise ConfigError(f"invalid host alias: {host!r}")
+    root = str(config.get("remote_root") or "")
+    if not root:
         raise ConfigError(
             "remote_root is empty. Run `rgpu setup --host <alias> "
             "--remote-root <path>`."
         )
+    if not root.startswith("/"):
+        raise ConfigError("remote_root must be an absolute POSIX path")
     if not config.get("project_name"):
         raise ConfigError("project_name is empty")
+    if config.get("transport") not in ("auto", "rsync", "tar"):
+        raise ConfigError("transport must be auto, rsync or tar")
+    if config.get("scheduler") not in SCHEDULERS:
+        raise ConfigError("scheduler must be auto, tmux, sbatch or k8s")
+    entry = config.get("host_entry") or {}
+    port = entry.get("port")
+    if port not in (None, ""):
+        try:
+            port_value = int(port)
+        except (TypeError, ValueError):
+            raise ConfigError(f"invalid SSH port: {port!r}")
+        if not (1 <= port_value <= 65535):
+            raise ConfigError(f"invalid SSH port: {port}")
+    if not isinstance(config.get("env_setup", ""), str):
+        raise ConfigError("env_setup must be a string")
 
 
 def save_project_config(project: Path, data: dict) -> Path:
@@ -326,7 +411,8 @@ def save_project_config(project: Path, data: dict) -> Path:
     return paths["config"]
 
 
-def ssh_base(config: dict) -> list[str]:
+def ssh_opts(config: dict) -> list[str]:
+    """SSH options only; the destination is appended by ssh_dest()."""
     args = list(config.get("ssh_args") or DEFAULT_SSH_ARGS)
     if "-T" not in args:
         args.insert(0, "-T")
@@ -339,10 +425,41 @@ def ssh_base(config: dict) -> list[str]:
             args += ["-p", str(entry["port"])]
         if entry.get("identity_file"):
             args += ["-i", str(entry["identity_file"]), "-o", "IdentitiesOnly=yes"]
+    return args
+
+
+def ssh_dest(config: dict) -> str:
+    entry = config.get("host_entry") or {}
+    mode = str(entry.get("ssh_mode") or "alias").lower()
+    if mode == "direct" and entry.get("hostname"):
         user = entry.get("user") or ""
-        target = f"{user}@{entry['hostname']}" if user else str(entry["hostname"])
-        return ["ssh"] + args + [target]
-    return ["ssh"] + args + [config["host"]]
+        host = str(entry["hostname"])
+        return f"{user}@{host}" if user else host
+    return str(config["host"])
+
+
+def ssh_base(config: dict, tty: bool = False) -> list[str]:
+    args = ssh_opts(config)
+    if tty:
+        args = [value for value in args if value != "-T"]
+        args.insert(0, "-t")
+    return ["ssh"] + args + [ssh_dest(config)]
+
+
+def remote_command(
+    config: dict,
+    command: str,
+    cwd: str | None = None,
+    env_setup: str = "",
+) -> str:
+    """Build one self-contained remote bash command (short SSH model)."""
+    parts = []
+    if cwd:
+        parts.append(f"cd {quote(cwd)}")
+    if str(env_setup or "").strip():
+        parts.append(str(env_setup).strip())
+    parts.append(command)
+    return " && ".join(parts)
 
 
 def ssh_run(
@@ -350,9 +467,12 @@ def ssh_run(
     command: str,
     timeout: int = 60,
     input_text: str | None = None,
+    cwd: str | None = None,
+    env_setup: str = "",
 ) -> subprocess.CompletedProcess:
+    remote = remote_command(config, command, cwd=cwd, env_setup=env_setup)
     return subprocess.run(
-        ssh_base(config) + [command],
+        ssh_base(config) + [f"bash -lc {quote(remote)}"],
         input=input_text,
         capture_output=True,
         text=True,
@@ -474,6 +594,7 @@ def tar_excludes(patterns: list[str]) -> list[str]:
     for pattern in patterns:
         if pattern.startswith("!"):
             continue
+        anchored = pattern.startswith("/") or pattern.startswith("./")
         p = pattern.lstrip("/")
         if p.startswith("./"):
             p = p[2:]
@@ -481,7 +602,9 @@ def tar_excludes(patterns: list[str]) -> list[str]:
             p = p.rstrip("/")
         if not p:
             continue
-        if not any(ch in p for ch in "*?[]"):
+        # GNU tar treats a bare pattern as a basename match at any depth.
+        # Only anchor patterns that the user explicitly rooted.
+        if anchored and not any(ch in p for ch in "*?[]"):
             p = "./" + p
         result.append(p)
     return result
@@ -550,7 +673,7 @@ def list_ssh_hosts() -> list[str]:
         match = re.match(r"(?i)^host\s+(.+)$", line)
         if not match:
             continue
-        for host in shlex.split(match.group(1)):
+        for host in shlex.split(match.group(1).split("#", 1)[0]):
             if host and "*" not in host and "?" not in host and "!" not in host:
                 if host not in hosts:
                     hosts.append(host)
@@ -572,6 +695,9 @@ def normalize_host_spec(spec: str) -> dict:
         hostname, _, tail = rest[1:].partition("]")
         if tail.startswith(":") and tail[1:].isdigit():
             port = int(tail[1:])
+    elif rest.count(":") > 1:
+        # Bare IPv6 (no port). Require brackets when a port is needed.
+        hostname = rest
     else:
         host, sep, maybe_port = rest.rpartition(":")
         if sep and maybe_port.isdigit():
@@ -619,6 +745,7 @@ def default_config_example() -> dict:
         "hosts": {},
         "default_host": "",
         "transport": "auto",
+        "scheduler": "auto",
     }
 
 

@@ -7,9 +7,10 @@
       "user": "root",
       "identity_file": "C:/Users/me/.ssh/id_ed25519_rgpu_gpu1",
       "ssh_mode": "alias",
-      "remote_root": "/root/work"
+      "remote_root": "/data/work"
     }
   },
   "default_host": "gpu1",
-  "transport": "auto"
+  "transport": "auto",
+  "scheduler": "auto"
 }

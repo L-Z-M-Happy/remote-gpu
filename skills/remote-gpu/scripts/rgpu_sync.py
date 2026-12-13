@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Code and artifact transport for the remote-gpu skill.
+"""Code and artifact transport for rgpu.
 
-Two transports are supported:
-  * rsync  - incremental, resumable, preferred on Linux/macOS
-  * tar    - zero-dependency streaming over ssh, default on Windows
-
-The caller chooses the transport (see rgpu_core.choose_transport); this module
-only implements the mechanics.
+The transport layer is deliberately independent of the scheduler. It only knows
+how to push the local project into ``source/`` and how to pull a remote path
+back, using rsync when both sides have it and tar over SSH otherwise.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import posixpath
 import shlex
 import shutil
 import subprocess
-import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 import rgpu_core as core
@@ -27,7 +27,12 @@ class TransportError(core.RgpuError):
 
 
 def _ssh_e(config: dict) -> str:
-    return " ".join(shlex.quote(part) for part in core.ssh_base(config))
+    """The rsync remote-shell command must contain options, not the host."""
+    return " ".join(shlex.quote(part) for part in core.ssh_opts(config))
+
+
+def _ssh_target(config: dict) -> str:
+    return core.ssh_dest(config)
 
 
 def write_exclude_file(project: Path, patterns: list[str]) -> Path:
@@ -37,19 +42,38 @@ def write_exclude_file(project: Path, patterns: list[str]) -> Path:
     return path
 
 
+def _drain(stream, sink: list[bytes]) -> None:
+    try:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            sink.append(chunk)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _tail_bytes(chunks: list[bytes], limit: int = 4000) -> bytes:
+    data = b"".join(chunks)
+    return data[-limit:]
+
+
 def push(
     project: Path,
     config: dict,
     transport: str,
     dry_run: bool = False,
     prune: bool = False,
+    timeout: int = 3600,
 ) -> dict:
     project = Path(project).resolve()
     patterns = core.read_ignore(project)
     if transport == "rsync":
-        return _push_rsync(project, config, patterns, dry_run, prune)
+        return _push_rsync(project, config, patterns, dry_run, prune, timeout)
     if transport == "tar":
-        return _push_tar(project, config, patterns, dry_run)
+        return _push_tar(project, config, patterns, dry_run, prune, timeout)
     raise TransportError(f"unknown transport: {transport}")
 
 
@@ -59,6 +83,7 @@ def _push_rsync(
     patterns: list[str],
     dry_run: bool,
     prune: bool,
+    timeout: int,
 ) -> dict:
     if not shutil.which("rsync"):
         raise TransportError(
@@ -71,7 +96,7 @@ def _push_rsync(
             f"mkdir -p {core.quote(source)} && "
             f"{core.cleanup_source_links_command(config)}"
         )
-        pre_proc = core.ssh_run(config, pre, timeout=20)
+        pre_proc = core.ssh_run(config, pre, timeout=30)
         if pre_proc.returncode != 0:
             raise TransportError(
                 "cannot prepare remote source directory: "
@@ -92,31 +117,46 @@ def _push_rsync(
         args.append("-n")
     if prune:
         args.append("--delete")
-    args += [str(project) + os.sep, f"{config['host']}:{source}/"]
-    proc = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    args += [str(project) + os.sep, f"{_ssh_target(config)}:{source}/"]
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TransportError(f"rsync push timed out after {timeout}s: {exc}")
     return {
         "transport": "rsync",
         "rc": proc.returncode,
         "stdout": proc.stdout,
         "stderr": proc.stderr,
         "dry_run": dry_run,
+        "prune": prune,
     }
 
 
 def _push_tar(
-    project: Path, config: dict, patterns: list[str], dry_run: bool
+    project: Path,
+    config: dict,
+    patterns: list[str],
+    dry_run: bool,
+    prune: bool,
+    timeout: int,
 ) -> dict:
     tar = shutil.which("tar")
     if not tar:
         raise TransportError(
             "tar was not found locally. On Windows 10+ it is C:\\Windows\\System32\\tar.exe; "
             "otherwise use WSL with --transport rsync."
+        )
+    if prune:
+        raise TransportError(
+            "tar push is overlay-only and cannot prune safely. "
+            "Use --transport rsync --prune, or delete stale files explicitly."
         )
     excludes = [f"--exclude={value}" for value in core.tar_excludes(patterns)]
     base = [
@@ -128,13 +168,16 @@ def _push_tar(
     ] + excludes + ["."]
 
     if dry_run:
-        proc = subprocess.run(base, capture_output=True)
+        proc = subprocess.run(base, capture_output=True, timeout=timeout)
         if proc.returncode != 0:
             raise TransportError(
                 "tar failed: " + proc.stderr.decode("utf-8", "replace")
             )
         listing = subprocess.run(
-            [tar, "-tf", "-"], input=proc.stdout, capture_output=True
+            [tar, "-tf", "-"],
+            input=proc.stdout,
+            capture_output=True,
+            timeout=timeout,
         )
         return {
             "transport": "tar",
@@ -142,14 +185,18 @@ def _push_tar(
             "stdout": listing.stdout.decode("utf-8", "replace"),
             "stderr": listing.stderr.decode("utf-8", "replace"),
             "dry_run": True,
+            "prune": False,
         }
 
-    local = subprocess.Popen(base, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    local = subprocess.Popen(
+        base, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
     source = core.source_dir(config)
     remote_cmd = (
-        f"umask 022 && mkdir -p {core.quote(source)} && "
+        f"umask 077 && mkdir -p {core.quote(source)} && "
         f"{core.cleanup_source_links_command(config)} && "
-        f"tar -xzf - --no-same-permissions -C {core.quote(source)}"
+        f"tar -xzf - --no-same-permissions --no-same-owner "
+        f"-C {core.quote(source)}"
     )
     remote = subprocess.Popen(
         core.ssh_base(config) + [remote_cmd],
@@ -159,9 +206,22 @@ def _push_tar(
     )
     assert local.stdout is not None
     local.stdout.close()
-    remote_out, _ = remote.communicate()
-    local_err = local.stderr.read() if local.stderr else b""
-    local.wait()
+    err_chunks: list[bytes] = []
+    assert local.stderr is not None
+    drain = threading.Thread(
+        target=_drain, args=(local.stderr, err_chunks), daemon=True
+    )
+    drain.start()
+    try:
+        remote_out, _ = remote.communicate(timeout=timeout)
+        local.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        local.kill()
+        remote.kill()
+        raise TransportError(f"tar push timed out after {timeout}s")
+    finally:
+        drain.join(timeout=5)
+    local_err = _tail_bytes(err_chunks)
     if local.returncode != 0:
         raise TransportError(
             "local tar failed: " + local_err.decode("utf-8", "replace")
@@ -177,6 +237,7 @@ def _push_tar(
         "stdout": remote_out.decode("utf-8", "replace"),
         "stderr": local_err.decode("utf-8", "replace"),
         "dry_run": False,
+        "prune": False,
     }
 
 
@@ -185,64 +246,84 @@ def remote_kind(config: dict, remote_path: str) -> str:
     proc = core.ssh_run(
         config,
         f"if [ -d {core.quote(target)} ]; then echo dir; "
-        f"elif [ -f {core.quote(target)} ]; then echo file; else echo missing; fi",
-        timeout=20,
+        f"elif [ -f {core.quote(target)} ]; then echo file; "
+        "else echo missing; fi",
+        timeout=30,
     )
-    return proc.stdout.strip() or "missing"
+    value = proc.stdout.strip().splitlines()
+    return value[-1] if value else "missing"
 
 
 def remote_size(config: dict, remote_path: str) -> int:
     target = core.remote_abs(config, remote_path)
-    cmd = (
-        f"if [ -d {core.quote(target)} ]; then du -sb {core.quote(target)} | awk '{{print $1}}'; "
-        f"elif [ -f {core.quote(target)} ]; then stat -c %s {core.quote(target)}; "
-        f"else exit 3; fi"
+    proc = core.ssh_run(
+        config,
+        f"du -sb {core.quote(target)} 2>/dev/null | awk '{{print $1}}'",
+        timeout=120,
     )
-    proc = core.ssh_run(config, cmd, timeout=30)
-    if proc.returncode != 0:
-        raise TransportError(f"cannot stat remote path: {target}")
     try:
-        return int(proc.stdout.strip().splitlines()[-1])
-    except Exception as exc:
-        raise TransportError(f"cannot parse remote size for {target}: {proc.stdout!r}") from exc
+        return int(proc.stdout.strip() or 0)
+    except ValueError:
+        return 0
 
 
 def pull(
     config: dict,
     remote_path: str,
-    local_path: str | None,
+    local_path: Path,
     transport: str,
+    force: bool = False,
+    timeout: int = 3600,
+    manifest: bool = False,
 ) -> dict:
     target = core.remote_abs(config, remote_path)
     kind = remote_kind(config, target)
     if kind == "missing":
         raise TransportError(f"remote path does not exist: {target}")
+    if local_path.exists() and not force:
+        raise TransportError(
+            f"local target already exists: {local_path}\n"
+            "Pass --force to replace/merge it, or choose another local path."
+        )
+    if kind == "file" and local_path.exists() and local_path.is_dir():
+        local_path = local_path / posixpath.basename(target.rstrip("/"))
+        if local_path.exists() and not force:
+            raise TransportError(
+                f"local target already exists: {local_path}; pass --force"
+            )
 
-    local = _resolve_local_target(target, local_path, kind)
-    local.parent.mkdir(parents=True, exist_ok=True)
+    remote_manifest = None
+    if manifest:
+        remote_manifest = build_manifest(config, target, timeout=timeout)
 
     if transport == "rsync":
-        return _pull_rsync(config, target, local, kind)
-    if transport == "tar":
-        return _pull_tar(config, target, local, kind)
-    raise TransportError(f"unknown transport: {transport}")
+        result = _pull_rsync(config, target, local_path, kind, force, timeout)
+    elif transport == "tar":
+        result = _pull_tar(config, target, local_path, kind, force, timeout)
+    else:
+        raise TransportError(f"unknown transport: {transport}")
+
+    if remote_manifest is not None:
+        local_manifest = build_local_manifest(local_path)
+        comparison = compare_manifests(remote_manifest, local_manifest)
+        result["manifest"] = remote_manifest
+        result["manifest_comparison"] = comparison
+        if not comparison["match"]:
+            raise TransportError(
+                "pulled artifact does not match the remote manifest: "
+                + comparison["summary"]
+            )
+    return result
 
 
-def _resolve_local_target(
-    remote_path: str, local_path: str | None, kind: str
-) -> Path:
-    basename = posixpath.basename(remote_path.rstrip("/")) or "artifact"
-    if not local_path:
-        return (Path.cwd() / basename).resolve()
-
-    target = Path(str(local_path)).expanduser()
-    # A file pulled into an existing directory keeps its remote name.
-    if kind == "file" and target.exists() and target.is_dir():
-        return (target / basename).resolve()
-    return target.resolve()
-
-
-def _pull_rsync(config: dict, remote: str, local: Path, kind: str) -> dict:
+def _pull_rsync(
+    config: dict,
+    remote: str,
+    local: Path,
+    kind: str,
+    force: bool,
+    timeout: int,
+) -> dict:
     if not shutil.which("rsync"):
         raise TransportError(
             "rsync was requested but is not installed locally. "
@@ -250,27 +331,34 @@ def _pull_rsync(config: dict, remote: str, local: Path, kind: str) -> dict:
         )
     if kind == "dir":
         local.mkdir(parents=True, exist_ok=True)
-        src = f"{config['host']}:{remote}/"
+        src = f"{_ssh_target(config)}:{remote}/"
         dst = str(local) + os.sep
     else:
-        src = f"{config['host']}:{remote}"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        src = f"{_ssh_target(config)}:{remote}"
         dst = str(local)
-    proc = subprocess.run(
-        [
-            "rsync",
-            "-az",
-            "--partial",
-            "--progress",
-            "-e",
-            _ssh_e(config),
-            src,
-            dst,
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    args = [
+        "rsync",
+        "-az",
+        "--partial",
+        "--progress",
+        "-e",
+        _ssh_e(config),
+    ]
+    if kind == "dir" and force:
+        args.append("--delete")
+    args += [src, dst]
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TransportError(f"rsync pull timed out after {timeout}s: {exc}")
     if proc.returncode != 0:
         raise TransportError(
             "rsync pull failed: " + (proc.stderr or proc.stdout).strip()
@@ -278,7 +366,14 @@ def _pull_rsync(config: dict, remote: str, local: Path, kind: str) -> dict:
     return {"transport": "rsync", "rc": 0, "target": str(local), "kind": kind}
 
 
-def _pull_tar(config: dict, remote: str, local: Path, kind: str) -> dict:
+def _pull_tar(
+    config: dict,
+    remote: str,
+    local: Path,
+    kind: str,
+    force: bool,
+    timeout: int,
+) -> dict:
     tar = shutil.which("tar")
     if not tar:
         raise TransportError("tar was not found locally")
@@ -290,6 +385,7 @@ def _pull_tar(config: dict, remote: str, local: Path, kind: str) -> dict:
                 core.ssh_base(config) + [f"cat {core.quote(remote)}"],
                 stdout=handle,
                 stderr=subprocess.PIPE,
+                timeout=timeout,
             )
         if proc.returncode != 0:
             try:
@@ -313,100 +409,244 @@ def _pull_tar(config: dict, remote: str, local: Path, kind: str) -> dict:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    tmpdir = Path(tempfile.mkdtemp(prefix=".rgpu-pull-", dir=str(local.parent)))
     local_proc = subprocess.Popen(
-        [tar, "-xzf", "-", "-C", str(local.parent)],
+        [tar, "-xzf", "-", "-C", str(tmpdir)],
         stdin=remote_proc.stdout,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
     assert remote_proc.stdout is not None
     remote_proc.stdout.close()
-    local_out, _ = local_proc.communicate()
-    remote_err = remote_proc.stderr.read() if remote_proc.stderr else b""
-    remote_proc.wait()
+    err_chunks: list[bytes] = []
+    assert remote_proc.stderr is not None
+    drain = threading.Thread(
+        target=_drain, args=(remote_proc.stderr, err_chunks), daemon=True
+    )
+    drain.start()
+    try:
+        local_out, _ = local_proc.communicate(timeout=timeout)
+        remote_proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        local_proc.kill()
+        remote_proc.kill()
+        raise TransportError(f"tar pull timed out after {timeout}s")
+    finally:
+        drain.join(timeout=5)
+    remote_err = _tail_bytes(err_chunks)
     if remote_proc.returncode != 0:
+        shutil.rmtree(tmpdir, ignore_errors=True)
         raise TransportError(
             "remote tar failed: " + remote_err.decode("utf-8", "replace")
         )
     if local_proc.returncode != 0:
+        shutil.rmtree(tmpdir, ignore_errors=True)
         raise TransportError(
             "local extraction failed: " + local_out.decode("utf-8", "replace")
         )
-    extracted = local.parent / base
-    if extracted.resolve() != local.resolve():
-        if local.exists() and local.is_dir():
-            raise TransportError(
-                f"local target {local} already exists; choose a different local path "
-                "instead of overwriting a directory"
-            )
+    extracted = tmpdir / base
+    if not extracted.exists():
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise TransportError(f"archive did not contain {base!r}")
+    if local.exists() and force:
+        shutil.copytree(extracted, local, dirs_exist_ok=True)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    else:
         os.replace(extracted, local)
+        shutil.rmtree(tmpdir, ignore_errors=True)
     return {"transport": "tar", "rc": 0, "target": str(local), "kind": kind}
 
 
 def remote_sha256(config: dict, remote_path: str) -> str:
     target = core.remote_abs(config, remote_path)
     proc = core.ssh_run(
-        config, f"sha256sum {core.quote(target)} | awk '{{print $1}}'", timeout=120
+        config, f"sha256sum {core.quote(target)} | awk '{{print $1}}'", timeout=300
     )
-    if proc.returncode != 0:
-        raise TransportError(f"sha256 failed: {proc.stderr.strip()}")
-    return proc.stdout.strip().splitlines()[-1]
+    return proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
 
 
 def remote_tree_stats(config: dict, remote_path: str) -> tuple[int, int]:
     target = core.remote_abs(config, remote_path)
-    cmd = (
-        f"find {core.quote(target)} -type f -printf '%s\\n' "
-        "| awk '{n++; s+=$1} END {print n+0, s+0}'"
+    proc = core.ssh_run(
+        config,
+        f"find {core.quote(target)} -type f -printf '%s\\n' 2>/dev/null "
+        "| awk '{{n++; s+=$1}} END {{print n+0, s+0}}'",
+        timeout=300,
     )
-    proc = core.ssh_run(config, cmd, timeout=60)
-    if proc.returncode != 0:
-        raise TransportError(f"remote find failed: {proc.stderr.strip()}")
     parts = proc.stdout.strip().split()
-    return int(parts[0]), int(parts[1])
+    if len(parts) >= 2:
+        try:
+            return int(parts[0]), int(parts[1])
+        except ValueError:
+            pass
+    return 0, 0
 
 
 def local_tree_stats(path: Path) -> tuple[int, int]:
     count = 0
     size = 0
+    if path.is_file():
+        return 1, path.stat().st_size
     for item in path.rglob("*"):
         if item.is_file():
             count += 1
-            size += item.stat().st_size
+            try:
+                size += item.stat().st_size
+            except OSError:
+                pass
     return count, size
 
 
 def verify(
     config: dict,
     remote_path: str,
-    local_path: str | None = None,
+    local_path: Path | None = None,
 ) -> dict:
     target = core.remote_abs(config, remote_path)
     kind = remote_kind(config, target)
     if kind == "missing":
         raise TransportError(f"remote path does not exist: {target}")
-    result: dict = {"remote": target, "kind": kind}
     if kind == "file":
-        result["remote_size"] = remote_size(config, target)
-        result["remote_sha256"] = remote_sha256(config, target)
-        local = Path(local_path).expanduser() if local_path else None
-        if local and local.exists() and local.is_file():
-            result["local_path"] = str(local)
-            result["local_size"] = local.stat().st_size
-            result["local_sha256"] = core.sha256_file(local)
+        remote_size_value = remote_size(config, target)
+        result = {
+            "remote": target,
+            "kind": "file",
+            "remote_size": remote_size_value,
+            "remote_sha256": remote_sha256(config, target),
+        }
+        if local_path and local_path.exists():
+            result["local_path"] = str(local_path)
+            result["local_size"] = local_path.stat().st_size
+            result["local_sha256"] = core.sha256_file(local_path)
             result["match"] = (
                 result["remote_size"] == result["local_size"]
                 and result["remote_sha256"] == result["local_sha256"]
             )
+        return result
+
+    remote_count, remote_bytes = remote_tree_stats(config, target)
+    result = {
+        "remote": target,
+        "kind": "dir",
+        "remote_files": remote_count,
+        "remote_bytes": remote_bytes,
+    }
+    if local_path and local_path.exists():
+        local_count, local_bytes = local_tree_stats(local_path)
+        result.update(
+            {
+                "local_path": str(local_path),
+                "local_files": local_count,
+                "local_bytes": local_bytes,
+                "match": (remote_count, remote_bytes)
+                == (local_count, local_bytes),
+            }
+        )
     else:
-        count, size = remote_tree_stats(config, target)
-        result["remote_files"] = count
-        result["remote_bytes"] = size
+        result["match"] = False
+        result["reason"] = "no local path; directory content was not compared"
     return result
 
 
-def print_result(result: dict) -> None:
-    for key, value in result.items():
-        if key in ("stdout", "stderr") and not value:
+def build_manifest(
+    config: dict, remote_path: str, timeout: int = 3600
+) -> dict:
+    """Build a path/size/sha256 manifest for a remote file or directory."""
+    target = core.remote_abs(config, remote_path)
+    kind = remote_kind(config, target)
+    if kind == "missing":
+        raise TransportError(f"remote path does not exist: {target}")
+    if kind == "file":
+        proc = core.ssh_run(
+            config,
+            f"stat -c %s {core.quote(target)}; sha256sum {core.quote(target)}",
+            timeout=timeout,
+        )
+        lines = proc.stdout.strip().splitlines()
+        if len(lines) < 2:
+            raise TransportError("could not build remote manifest")
+        return {
+            "root": target,
+            "kind": "file",
+            "files": {
+                posixpath.basename(target): {
+                    "size": int(lines[0].strip()),
+                    "sha256": lines[1].split()[0],
+                }
+            },
+        }
+
+    cmd = (
+        f"cd {core.quote(target)} && "
+        "find . -type f -print0 | sort -z | "
+        "while IFS= read -r -d '' f; do "
+        "printf '%s\\t%s\\t' \"${f#./}\" \"$(stat -c %s \"$f\")\"; "
+        "sha256sum \"$f\" | cut -d' ' -f1; done"
+    )
+    proc = core.ssh_run(config, cmd, timeout=timeout)
+    if proc.returncode != 0:
+        raise TransportError(
+            "remote manifest failed: " + (proc.stderr or proc.stdout).strip()
+        )
+    files: dict[str, dict] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
             continue
-        print(f"{key}: {value}")
+        path, size, digest = parts
+        try:
+            files[path] = {"size": int(size), "sha256": digest}
+        except ValueError:
+            continue
+    return {"root": target, "kind": "dir", "files": files}
+
+
+def build_local_manifest(path: Path) -> dict:
+    path = Path(path)
+    if path.is_file():
+        return {
+            "root": str(path),
+            "kind": "file",
+            "files": {
+                path.name: {
+                    "size": path.stat().st_size,
+                    "sha256": core.sha256_file(path),
+                }
+            },
+        }
+    files: dict[str, dict] = {}
+    for item in sorted(path.rglob("*")):
+        if item.is_file():
+            rel = item.relative_to(path).as_posix()
+            files[rel] = {
+                "size": item.stat().st_size,
+                "sha256": core.sha256_file(item),
+            }
+    return {"root": str(path), "kind": "dir", "files": files}
+
+
+def compare_manifests(remote: dict, local: dict) -> dict:
+    remote_files = remote.get("files", {})
+    local_files = local.get("files", {})
+    missing = sorted(set(remote_files) - set(local_files))
+    extra = sorted(set(local_files) - set(remote_files))
+    mismatched = []
+    for name in sorted(set(remote_files) & set(local_files)):
+        if remote_files[name] != local_files[name]:
+            mismatched.append(name)
+    match = not missing and not extra and not mismatched
+    summary_parts = []
+    if missing:
+        summary_parts.append(f"{len(missing)} missing")
+    if extra:
+        summary_parts.append(f"{len(extra)} extra")
+    if mismatched:
+        summary_parts.append(f"{len(mismatched)} mismatched")
+    return {
+        "match": match,
+        "files": len(remote_files),
+        "missing": missing[:20],
+        "extra": extra[:20],
+        "mismatched": mismatched[:20],
+        "summary": ", ".join(summary_parts) or "all files match",
+    }

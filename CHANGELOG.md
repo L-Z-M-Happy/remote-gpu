@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 — 2026-12-13
+
+- Replace the persistent SSH daemon with short SSH per command.
+- Add scheduler adapters: tmux, Slurm `sbatch`, Kubernetes `k8s`.
+- Fix rsync `-e` (host no longer duplicated), tar exclude anchoring, tar
+  stderr deadlock, pull overwrite guards and directory verification.
+- Ignore project-level SSH options to prevent `ProxyCommand` injection.
+- Require explicit host-key acceptance before sending a password.
+- Add `preflight`, `manifest`, `pull --manifest`, `--max-hours`,
+  `stop --grace`, job provenance and `jobs --reconcile`.
+- Add a dated rented-GPU platform fact sheet.
+
 ## 0.2.1 — 2026-12-13
 
 - Only prompt for a password when the key test actually fails.

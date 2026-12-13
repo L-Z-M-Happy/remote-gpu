@@ -7,10 +7,11 @@ options and architecture are in the
 
 ## What it gives an agent
 
-- one persistent SSH shell per project (`cd`, exports and activations survive)
-- durable tmux jobs with `logs/<job>.log` and an authoritative exit marker
+- short SSH commands with explicit `env_setup` (no daemon, no hidden shell)
+- long jobs on `tmux`, Slurm `sbatch` or a Kubernetes `Job`
 - code-only sync: tar over SSH on Windows, rsync on Linux/macOS
-- a host registry for multiple servers, passwordless first
+- a host registry with explicit host-key acceptance
+- preflight checks, job provenance, logs, manifests and artifact verification
 - a small, generic contract: `source/`, `data/`, `logs/`; no CUDA/PyTorch or
   output-layout assumptions
 
@@ -47,19 +48,21 @@ python $R host test <alias>
 python $R use <alias>
 python $R setup --host <alias> --remote-root <path> --yes --gitignore
 
+python $R status
 python $R doctor
 python $R push
-python $R job --name exp1 --gpu 0 -- "python train.py"
+python $R job --name exp1 --scheduler tmux --gpu 0 -- "python train.py"
 python $R logs exp1 --follow --timeout 120
-python $R pull logs/exp1.log --yes
+python $R pull outputs/exp1 --manifest --yes
 ```
 
 If passwordless SSH is not configured:
 
 ```powershell
 # Set RGPU_PASSWORD in a private input, or run in a terminal and let rgpu prompt.
+# A new host key must be accepted explicitly.
 python $R host add --alias <alias> --hostname <host> --port 22 `
-  --user <user> --remote-root <path>
+  --user <user> --remote-root <path> --accept-new-host-key
 ```
 
 ## Layout
@@ -75,14 +78,16 @@ python $R host add --alias <alias> --hostname <host> --port 22 `
 
 ## Requirements
 
-- Local: Python 3.9+, OpenSSH, `tar`; `paramiko` optional for password bootstrap.
-- Remote: Linux, `bash`, `base64`, `tar`, `tmux`; `rsync` optional.
+- Local: Python 3.9+, OpenSSH, `tar`; `paramiko` optional for password bootstrap;
+  `kubectl` only for the Kubernetes scheduler.
+- Remote: Linux, `bash`, `base64`, `tar`, `sha256sum`, `find`, `stat`; `tmux`
+  or Slurm for long jobs; `rsync` optional.
 
 ## Docs
 
 - `SKILL.md` — the agent-facing contract and workflow.
-- `references/` — hosts, setup, examples, protocol, training, datasets,
-  troubleshooting.
+- `references/` — hosts, setup, examples, execution, training, datasets,
+  troubleshooting, platforms.
 - `evals/cases.md` — manual regression scenarios.
 
 ## License

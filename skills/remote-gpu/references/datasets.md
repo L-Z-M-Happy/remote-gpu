@@ -1,11 +1,4 @@
-# Datasets on the server
-
-## Rule
-
-Datasets are downloaded **on the server**, into the project's `data/`
-directory. They are never downloaded locally or uploaded from local. Check the
-host's free space and inodes before every large download; shared disks can be
-nearly full.
+# Datasets
 
 ## Location and disk
 
@@ -13,7 +6,7 @@ nearly full.
 <remote_dir>/data/<dataset-name>/
 ```
 
-`rgpu job` commands run in `<remote_dir>/source`; `data/` is its
+`rgpu run` and `rgpu job` start in `<remote_dir>/source`; `data/` is its
 sibling at `<remote_dir>/data`, so use `../data` or an absolute path. Keep
 caches there too:
 
@@ -30,46 +23,39 @@ df -i .
 du -sh ../data/*
 ```
 
-`df -i` matters: the disk can run out of inodes before bytes.
+Inodes matter as much as bytes. A shared disk may be nearly full.
 
-## Download as a detached job
+## Download as a job
 
-Downloads often take longer than the 2-minute control timeout. Use a job:
+A download is a long task; run it under a scheduler:
 
 ```powershell
-python $R job --name data-<name> --gpu none -- `
-  "export HF_HOME=$PWD/../data/.hf && \
-   python -m pip install -U huggingface_hub && \
+rgpu job --name data-<name> --gpu none -- `
+  "export HF_HOME=$PWD/../data/.hf && `
+   python -m pip install -U huggingface_hub && `
    hf download <repo> --local-dir ../data/<name>"
 ```
 
-Or, if the project already has the tool:
+Or use the project's own downloader:
 
 ```powershell
-python $R job --name data-<name> --gpu none -- `
-  "git clone <url> ../data/<name>"
+rgpu job --name data-<name> -- "python scripts/download.py --root ../data/<name>"
 ```
 
-Monitor:
+For Slurm/Kubernetes, use the same command with `--scheduler sbatch` or
+`--scheduler k8s` and the scheduler's options. The dataset must land on the
+shared filesystem/PVC that the job can see.
 
-```powershell
-python $R logs data-<name> --tail 80
-python $R logs data-<name> --follow --timeout 120
-```
+## Never sync datasets
 
-Prefer resumable tools:
+`data/` is excluded from `push` and never pulled by default. Do not copy a
+dataset from local. If the server has no direct internet access, download on a
+machine that does and copy it to the server out of band; `rgpu` is not a
+dataset transfer tool.
 
-- `hf download` (or `huggingface-cli download`) resumes partial files.
-- `git clone --depth 1` for code/dataset repos when history is not needed.
-- `wget -c` / `curl -C -` for direct files.
-- Verify checksums when the source publishes one.
+## Tokens and gated datasets
 
-Do not `cat` a huge file into the control channel. Use `tail`, `head`, `wc`,
-`du`, or `sha256sum`.
-
-## Authentication
-
-Some datasets need a HuggingFace or cloud token. Put it in a server-side file:
+Keep the token in a server-side file with `chmod 600`, not in the command line:
 
 ```bash
 mkdir -p ~/.config/<project>
@@ -86,11 +72,10 @@ source ~/.config/<project>/env
 Never put the token in `rgpu run`, a job name, a log line or the repository.
 `rgpu run` archives command text.
 
-## Avoid duplicate copies
+## Cache hygiene
 
-- One canonical copy under `data/`; symlink it into other projects if needed.
-- Do not copy a dataset into every experiment/output directory.
-- Do not pull a dataset to local for inspection. Run `du`, `find`, `head`, or a
-  small Python script on the server instead.
-- Ask before deleting a dataset or an old run directory; it may belong to
-  another user or another project.
+- Point `HF_HOME`, `TORCH_HOME`, `TRANSFORMERS_CACHE`, `PIP_CACHE_DIR` at
+  `../data/.cache` if the project supports it.
+- Delete only your own stale caches; ask before removing anything shared.
+- A failed download can leave a partial directory. Re-run with the tool's
+  resume flag rather than starting from zero.

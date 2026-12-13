@@ -81,12 +81,103 @@ def ensure_key(alias: str, identity_file: str | None) -> tuple[Path, str, bool]:
     return key, pub.read_text(encoding="utf-8").strip(), created
 
 
+def scan_host_key(hostname: str, port: int) -> tuple[str, str]:
+    """Return (known_hosts line, SHA256 fingerprint) without authenticating."""
+    proc = subprocess.run(
+        ["ssh-keyscan", "-T", "10", "-p", str(port), hostname],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+    )
+    lines = [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not lines:
+        raise BootstrapError(
+            "could not read the server host key with ssh-keyscan; "
+            "check the hostname/port, or add the host to ~/.ssh/known_hosts "
+            "manually and retry"
+        )
+    line = lines[0]
+    fp_proc = subprocess.run(
+        ["ssh-keygen", "-lf", "-"],
+        input=line + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    parts = fp_proc.stdout.strip().split()
+    fingerprint = parts[1] if len(parts) >= 2 else ""
+    if not fingerprint:
+        raise BootstrapError(
+            "could not compute the server host-key fingerprint: "
+            + (fp_proc.stderr or fp_proc.stdout).strip()
+        )
+    return line, fingerprint
+
+
+def trust_host_key(
+    hostname: str,
+    port: int,
+    accept_new: bool = False,
+    expected_fingerprint: str = "",
+) -> str:
+    """Verify/accept a host key before a password is sent."""
+    line, fingerprint = scan_host_key(hostname, port)
+    if expected_fingerprint:
+        expected = expected_fingerprint.strip()
+        if fingerprint != expected:
+            raise BootstrapError(
+                "host key fingerprint mismatch:\n"
+                f"  expected: {expected}\n"
+                f"  received: {fingerprint}\n"
+                "Refusing to send a password."
+            )
+    elif accept_new:
+        pass
+    elif sys.stdin.isatty():
+        answer = input(
+            f"Trust this host key?\n  {hostname}:{port}\n  {fingerprint}\n"
+            "Continue? [y/N] "
+        ).strip().lower()
+        if answer not in ("y", "yes"):
+            raise BootstrapError("host key was not accepted")
+    else:
+        raise BootstrapError(
+            "the server host key is not trusted yet. Verify this fingerprint "
+            f"out-of-band, then pass --trust-host-key {fingerprint} "
+            "(or --accept-new-host-key for TOFU):\n"
+            f"  {fingerprint}"
+        )
+
+    known = Path.home() / ".ssh" / "known_hosts"
+    known.parent.mkdir(parents=True, exist_ok=True)
+    existing = (
+        known.read_text(encoding="utf-8", errors="replace")
+        if known.exists()
+        else ""
+    )
+    if line not in existing.splitlines():
+        with open(known, "a", encoding="utf-8") as handle:
+            if existing and not existing.endswith("\n"):
+                handle.write("\n")
+            handle.write(line + "\n")
+    return fingerprint
+
+
 def install_key(
     hostname: str,
     port: int,
     user: str,
     password: str,
     pubkey: str,
+    accept_new: bool = False,
+    expected_fingerprint: str = "",
 ) -> str:
     try:
         import paramiko
@@ -96,8 +187,12 @@ def install_key(
             "python -m pip install paramiko"
         ) from exc
 
+    fingerprint = trust_host_key(
+        hostname, port, accept_new=accept_new, expected_fingerprint=expected_fingerprint
+    )
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
     try:
         client.connect(
             hostname=hostname,
@@ -208,7 +303,7 @@ def test_alias(alias: str) -> tuple[bool, str]:
             "-o",
             "ConnectTimeout=10",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            "StrictHostKeyChecking=yes",
             alias,
             "true",
         ],
@@ -238,7 +333,7 @@ def test_direct(
             "-o",
             "ConnectTimeout=10",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            "StrictHostKeyChecking=yes",
             f"{user}@{hostname}",
             "true",
         ],
@@ -258,6 +353,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--user", required=True)
     parser.add_argument("--identity-file")
     parser.add_argument("--password-env", default="RGPU_PASSWORD")
+    parser.add_argument("--accept-new-host-key", action="store_true")
+    parser.add_argument("--trust-host-key", default="")
     parser.add_argument("--ssh-mode", choices=["alias", "direct"], default="alias")
     parser.add_argument("--no-ssh-config", action="store_true")
     args = parser.parse_args(argv)
@@ -305,7 +402,13 @@ def main(argv: list[str] | None = None) -> int:
                     "key. Detail: " + key_detail
                 )
             fingerprint = install_key(
-                args.hostname, args.port, args.user, password, pubkey
+                args.hostname,
+                args.port,
+                args.user,
+                password,
+                pubkey,
+                accept_new=args.accept_new_host_key,
+                expected_fingerprint=args.trust_host_key,
             )
             key_ok, key_detail = test_direct(
                 args.hostname, args.port, args.user, key
