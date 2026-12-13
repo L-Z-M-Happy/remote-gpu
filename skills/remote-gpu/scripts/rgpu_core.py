@@ -23,7 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 STATE_DIRNAME = ".rgpu"
 
 DEFAULT_IGNORE = [
@@ -763,3 +763,4 @@ def print_json(data) -> None:
 
 def stderr(message: str) -> None:
     print(message, file=sys.stderr)
+
