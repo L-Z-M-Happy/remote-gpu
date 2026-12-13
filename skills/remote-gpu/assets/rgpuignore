@@ -1,0 +1,14 @@
+# Copy to <project>/.rgpuignore and add project-specific patterns.
+# Default excludes: data/, logs/, .git/, .rgpu/, virtualenvs, caches,
+# .env files, *.pem, *.key.
+# Add project-specific artifacts here (outputs/, checkpoints/, runs/, wandb/,
+# large media) so a pull followed by a push does not upload them back.
+
+# Examples:
+# outputs/
+# checkpoints/
+# runs/
+# wandb/
+# .cache/
+# notebooks/.ipynb_checkpoints/
+# assets/videos/

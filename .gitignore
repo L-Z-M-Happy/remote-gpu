@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# rgpu project state
+.rgpu/
+
+# Local logs and artifacts
+*.log
+outputs/
+runs/
+checkpoints/
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
