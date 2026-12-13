@@ -64,8 +64,8 @@ safety rules in `SKILL.md` still apply.
 npx skills add L-Z-M-Happy/remote-gpu
 ```
 
-Or copy this repository's `SKILL.md`, `scripts/` and `examples/` into your
-agent's skill folder.
+Or copy this repository's `SKILL.md`, `scripts/`, `examples/` and `tests/` into
+your agent's skill folder.
 
 ## Quick start
 
@@ -89,10 +89,14 @@ python "$SKILL_DIR/scripts/sync.py"
 # 4. Pick the GPU with the most free memory
 ssh gpu2 "nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits"
 
-# 5. Launch a background experiment
+# 5. Choose the Python environment
+#    If you did not name one, the agent lists `conda env list` or offers to
+#    install Miniconda. Do not default to base/myenv.
+
+# 6. Launch a background experiment
 ssh gpu2 'cd /data/work/<project>/source && \
   mkdir -p ../logs/exp1 && \
-  CUDA_VISIBLE_DEVICES=<index> setsid nohup bash run_exp.sh \
+  PYTHON=<absolute-python> CUDA_VISIBLE_DEVICES=<index> setsid nohup bash run_exp.sh \
   > ../logs/exp1/train.log 2>&1 < /dev/null & \
   echo $!'
 ```
@@ -108,6 +112,8 @@ The agent reads `SKILL.md` and executes normal SSH commands:
 - asks for host/port/user/password when passwordless SSH is missing;
 - runs `scripts/sync.py` before an experiment;
 - checks `nvidia-smi` and chooses the card with the most free memory;
+- asks which Python environment to use, listing conda environments or offering
+  Miniconda when none exists;
 - launches `nohup`, writes `.rgpu/jobs/<job>.json`;
 - checks `ps`, `tail`, `nvidia-smi`, `ls`;
 - stops with `kill`;
@@ -116,7 +122,8 @@ The agent reads `SKILL.md` and executes normal SSH commands:
 ## Requirements
 
 - Local: Python 3.9+, OpenSSH, `tar` (Windows 10+ ships it).
-- Remote: Linux, `bash`, `tar`, `nvidia-smi` for NVIDIA GPUs.
+- Remote: Linux, `bash`, `tar`, `nvidia-smi` for NVIDIA GPUs. `conda` is
+  optional; Miniconda can be installed after asking.
 - No third-party Python packages.
 
 ## Tests

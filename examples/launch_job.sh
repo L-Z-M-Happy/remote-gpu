@@ -9,6 +9,7 @@
 # The script:
 #   - reads .rgpu/config.json when --host/--root are omitted;
 #   - picks the GPU with the most free memory by default;
+#   - exports --python as PYTHON for the experiment script;
 #   - starts setsid nohup on the remote host (falls back to nohup);
 #   - writes .rgpu/jobs/<name>.json with pid, pgid, process_group,
 #     script, log, gpu and started_at.
@@ -24,10 +25,12 @@ SCRIPT=""
 LOG_REL=""
 GPU_MODE="auto"
 PROJECT="."
+PYTHON_PATH=""
 
 usage() {
   echo "usage: $0 --name NAME --script SCRIPT [--host ALIAS] [--root PATH]" >&2
-  echo "       [--log logs/NAME/train.log] [--gpu auto|none|INDEX] [--project DIR]" >&2
+  echo "       [--log logs/NAME/train.log] [--gpu auto|none|INDEX]" >&2
+  echo "       [--python /absolute/python] [--project DIR]" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -38,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     --script) [[ $# -ge 2 ]] || { echo "ERROR: --script needs a value" >&2; exit 1; }; SCRIPT="$2"; shift 2 ;;
     --log) [[ $# -ge 2 ]] || { echo "ERROR: --log needs a value" >&2; exit 1; }; LOG_REL="$2"; shift 2 ;;
     --gpu) [[ $# -ge 2 ]] || { echo "ERROR: --gpu needs a value" >&2; exit 1; }; GPU_MODE="$2"; shift 2 ;;
+    --python) [[ $# -ge 2 ]] || { echo "ERROR: --python needs a value" >&2; exit 1; }; PYTHON_PATH="$2"; shift 2 ;;
     --project) [[ $# -ge 2 ]] || { echo "ERROR: --project needs a value" >&2; exit 1; }; PROJECT="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 1 ;;
@@ -96,6 +100,10 @@ if [[ -z "$HOST" || -z "$ROOT" ]]; then
   exit 1
 fi
 check_host "$HOST"
+if [[ -n "$PYTHON_PATH" && "$PYTHON_PATH" != /* ]]; then
+  echo "ERROR: --python must be an absolute remote path" >&2
+  exit 1
+fi
 
 REMOTE_DIR="$ROOT/$PROJECT_NAME"
 REMOTE_SOURCE="$REMOTE_DIR/source"
@@ -180,6 +188,7 @@ if [ ! -f $(q "$SCRIPT_PATH") ]; then
 fi
 mkdir -p $(q "$(dirname "$LOG_PATH")") || exit 1
 ${GPU:+export CUDA_VISIBLE_DEVICES=$(q "$GPU")}
+${PYTHON_PATH:+export PYTHON=$(q "$PYTHON_PATH")}
 if command -v setsid >/dev/null 2>&1; then
   setsid nohup bash $(q "$SCRIPT_PATH") > $(q "$LOG_PATH") 2>&1 < /dev/null &
   setsid_used=1
@@ -252,5 +261,6 @@ echo "job: $NAME"
 echo "host: $HOST"
 echo "pid: $PID"
 echo "gpu: ${GPU:-none}"
+echo "python: ${PYTHON_PATH:-from script}"
 echo "log: $LOG_REL"
 

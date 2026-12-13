@@ -57,6 +57,9 @@ stops the process group; use `--force` only when you are sure.
    non-empty directory, or stopping a job.
 8. **Never ask for a password in chat.** Use the agent's private secret input,
    or run the command in a terminal and let it prompt.
+9. **Never assume a Python environment.** If the user did not name one, list
+   the conda environments (or ask about installing Miniconda) and let the user
+   choose. Do not default to `base` or `myenv`.
 
 ## Remote layout
 
@@ -328,7 +331,54 @@ Or use the example helper:
 bash "$SKILL_DIR/examples/pick_gpu.sh" --host <alias>
 ```
 
-## 4. Run an experiment in the background
+## 4. Choose the Python environment
+
+Do not assume a Python environment. The experiment script must use the one the
+user chose.
+
+- If the user named an environment in the conversation (conda env, venv, uv,
+  docker image), use it.
+- If the project has `environment.yml`, `requirements.txt`, `pyproject.toml`,
+  or `uv.lock`, offer to create the environment from that file.
+- If not, inspect the server and ask before launching:
+  - if `conda` exists, list the environments and show them:
+    ```bash
+    ssh <alias> "command -v conda && conda env list"
+    ```
+    If `command -v conda` is empty, also check `$HOME/miniconda3/bin/conda`
+    and `$HOME/anaconda3/bin/conda` before concluding conda is missing.
+    Ask which environment to use, or whether to create a new one.
+  - if `conda` is missing, tell the user and ask whether to install Miniconda.
+    After confirmation, install it under a user-writable path:
+    ```bash
+    ssh <alias> 'set -e; \
+      curl -fsSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
+        -o /tmp/miniconda.sh; \
+      bash /tmp/miniconda.sh -b -p "$HOME/miniconda3"; \
+      "$HOME/miniconda3/bin/conda" --version'
+    ```
+    Use `Miniconda3-latest-Linux-aarch64.sh` on aarch64. If `curl` is missing,
+    use `wget -O /tmp/miniconda.sh <url>`. Do not install into a shared system
+    path without permission.
+- Never default to `base`, `myenv`, or `/opt/conda`. Those are examples, not
+  assumptions.
+- Put the chosen activation in the experiment script, not in this skill.
+
+Any of these is fine, as long as the script resolves the chosen interpreter:
+
+```bash
+# conda
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
+conda activate <env>
+
+# venv
+source <venv>/bin/activate
+
+# direct interpreter
+<venv>/bin/python train.py --config configs/exp1.yaml
+```
+
+## 5. Run an experiment in the background
 
 Put the exact command in a project script, for example `run_exp.sh`:
 
@@ -340,11 +390,11 @@ set -euo pipefail
 echo "START $(date -Is) GPU=${CUDA_VISIBLE_DEVICES:-none}"
 nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits || true
 
-# Fail instead of running with the wrong Python environment.
-source /opt/conda/etc/profile.d/conda.sh
-conda activate <env>
+# The launcher can export PYTHON (--python), or set it here after asking
+# which environment to use (section 4). Do not default to base/myenv.
+PYTHON="${PYTHON:?set PYTHON to the chosen interpreter}"
 
-python train.py --config configs/exp1.yaml
+"$PYTHON" train.py --config configs/exp1.yaml
 ```
 
 Sync it, then launch on the server. The launcher must:
@@ -372,14 +422,15 @@ The log path is chosen by the project. It can be `logs/exp1/train.log`,
 Do not try to quote a complex command inline; generate a launcher script.
 
 Or use the example helper (it reads `.rgpu/config.json` when `--host/--root`
-are omitted, refuses a duplicate live job, and checks that the process is still
-alive after 1 second):
+are omitted, exports `--python` as `PYTHON`, refuses a duplicate live job, and
+checks that the process is still alive after 1 second):
 
 ```bash
-bash "$SKILL_DIR/examples/launch_job.sh" --name exp1 --script run_exp.sh
+bash "$SKILL_DIR/examples/launch_job.sh" --name exp1 --script run_exp.sh \
+  --python <absolute-python-path>
 ```
 
-## 5. Check status and outputs
+## 6. Check status and outputs
 
 Read the job metadata first:
 
@@ -428,7 +479,7 @@ ssh <alias> "ls -lh <remote_root>/<project>/outputs"
 ssh <alias> "tail -n 20 <remote_root>/<project>/outputs/exp1/metrics.json"
 ```
 
-## 6. Stop a job
+## 7. Stop a job
 
 Read `pid`, `pgid`, `process_group` and `script` from the metadata first.
 Confirm the PID is still the job:
@@ -467,7 +518,7 @@ bash "$SKILL_DIR/examples/job_status.sh" --name exp1 --stop
 `job_status.sh --stop` verifies the PID still matches the recorded script and
 stops the process group. Pass `--force` only after confirming the PID is yours.
 
-## 7. Pull results
+## 8. Pull results
 
 Only pull what you need:
 
@@ -483,7 +534,7 @@ scp <alias>:<remote_root>/<project>/outputs/exp1/metrics.json ./outputs/exp1/
 
 Do not pull datasets or checkpoints unless the user asks.
 
-## 8. Datasets
+## 9. Datasets
 
 `data/` is remote-only. Download on the server, for example:
 
@@ -508,7 +559,7 @@ Check disk first:
 ssh <alias> "df -h <remote_root>; df -i <remote_root>"
 ```
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
@@ -523,7 +574,7 @@ ssh <alias> "df -h <remote_root>; df -i <remote_root>"
 | `CUDA_VISIBLE_DEVICES` ignored | Check whether the command or framework overrides it. |
 | Job still running but no output | Check `ps`, log mtime, and GPU utilization. |
 
-## 10. Safety rules
+## 11. Safety rules
 
 - Never sync `data/` or `logs/`.
 - Run `python "$SKILL_DIR/scripts/sync.py" --dry-run` before the first

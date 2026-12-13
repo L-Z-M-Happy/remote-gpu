@@ -297,7 +297,7 @@ def main() -> int:
         {
             "host": host,
             "cmd": command,
-            "stdin": stdin[:200].decode("utf-8", "replace"),
+            "stdin": stdin[:2000].decode("utf-8", "replace"),
         }
     )
     try:

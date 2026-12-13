@@ -276,6 +276,34 @@ class HelperExecutionTest(unittest.TestCase):
         self.assertEqual(second.returncode, 1)
         self.assertIn("still running", second.stderr)
 
+    def test_launch_exports_python(self) -> None:
+        result = self.run_script(
+            "launch_job.sh",
+            "--project",
+            str(self.project),
+            "--host",
+            "fake",
+            "--root",
+            self.remote.as_posix(),
+            "--name",
+            "exp1",
+            "--script",
+            "run.sh",
+            "--gpu",
+            "none",
+            "--python",
+            "/opt/py/bin/python",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        launch_calls = [
+            call for call in self.state()["calls"] if call["cmd"] == "bash -s"
+        ]
+        self.assertTrue(launch_calls)
+        self.assertTrue(
+            any("export PYTHON=/opt/py/bin/python" in call["stdin"] for call in launch_calls),
+            launch_calls,
+        )
+
     def test_missing_script_does_not_write_metadata(self) -> None:
         result = self.run_script(
             "launch_job.sh",
