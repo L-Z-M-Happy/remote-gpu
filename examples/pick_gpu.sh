@@ -18,13 +18,25 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --host) HOST="${2:-}"; shift 2 ;;
-    --project) PROJECT="${2:-}"; shift 2 ;;
-    --min-free) MIN_FREE="${2:-0}"; shift 2 ;;
+    --host) [[ $# -ge 2 ]] || { echo "ERROR: --host needs a value" >&2; exit 1; }; HOST="$2"; shift 2 ;;
+    --project) [[ $# -ge 2 ]] || { echo "ERROR: --project needs a value" >&2; exit 1; }; PROJECT="$2"; shift 2 ;;
+    --min-free) [[ $# -ge 2 ]] || { echo "ERROR: --min-free needs a value" >&2; exit 1; }; MIN_FREE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
 done
+
+if ! [[ "$MIN_FREE" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --min-free must be a decimal number of MB" >&2
+  exit 1
+fi
+
+check_host() {
+  if [[ -z "$1" || "$1" == -* || "$1" =~ [[:space:]] ]]; then
+    echo "ERROR: invalid host: $1" >&2
+    exit 1
+  fi
+}
 
 PY=""
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
@@ -56,6 +68,7 @@ if [[ -z "$HOST" ]]; then
   echo "ERROR: no host; pass --host or write .rgpu/config.json" >&2
   exit 1
 fi
+check_host "$HOST"
 
 OUT="$(
   ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
@@ -100,7 +113,7 @@ fi
 INDEX="${BEST%%,*}"
 FREE="${BEST##*,}"
 
-if [[ "$MIN_FREE" =~ ^[0-9]+$ ]] && (( MIN_FREE > 0 )) && (( FREE < MIN_FREE )); then
+if (( 10#$MIN_FREE > 0 )) && (( 10#$FREE < 10#$MIN_FREE )); then
   echo "ERROR: max free ${FREE}MB is below --min-free ${MIN_FREE}MB" >&2
   exit 2
 fi

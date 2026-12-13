@@ -25,18 +25,20 @@ If the skill was copied into the project, `scripts/sync.py` is also valid.
 
 ## Optional helper examples
 
-`examples/` contains small reference scripts. They are optional; use them from
-bash/WSL/Git Bash, or read them as patterns:
+`examples/` contains reference scripts, not a fixed workflow. Generate the
+launcher and status commands that fit the project; when you do, keep the job
+metadata contract and the safety rules below. The examples are useful as
+patterns:
 
 - `examples/pick_gpu.sh` — print the GPU with the most free memory.
-- `examples/launch_job.sh` — pick a GPU, start `nohup`, write `.rgpu/jobs/<job>.json`.
+- `examples/launch_job.sh` — pick a GPU, start `setsid nohup`, write `.rgpu/jobs/<job>.json`.
 - `examples/job_status.sh` — show status/logs, or stop a job.
 - `examples/run_exp.sh` — project-side experiment template.
 
-`launch_job.sh` checks that the script exists and that the process is still
-alive after 1 second. `job_status.sh --stop` checks that the PID still matches
-the recorded script and stops the process group; use `--force` only when you
-are sure.
+`launch_job.sh` refuses a name whose recorded job is still running, checks that
+the script exists, and verifies the process is alive after 1 second.
+`job_status.sh --stop` checks that the PID still matches the recorded script and
+stops the process group; use `--force` only when you are sure.
 
 `scripts/sync.py` remains the only required script.
 
@@ -72,6 +74,11 @@ These top-level entries are fixed:
 Everything else is project-defined. Do not assume `outputs/`, `checkpoints/`,
 `runs/` or any other directory exists; the project decides.
 
+`source/` is an exact mirror of the local project. Anything created there that
+does not exist locally is deleted by the next sync. Write generated artifacts
+outside `source/` (for example `../outputs` or `../checkpoints`) or list them
+in `.rgpuignore`.
+
 `logs/` is a tree, not a single file. Any layout is fine:
 
 ```text
@@ -86,9 +93,44 @@ logs/
 Record the chosen log path in `.rgpu/jobs/<job>.json`; do not assume
 `logs/<job>.log`.
 
+### Job metadata
+
+Every job writes one JSON object to `.rgpu/jobs/<job>.json`. Generated
+launchers and the examples use the same fields:
+
+```json
+{
+  "job": "exp1",
+  "pid": 12345,
+  "pgid": 12345,
+  "process_group": true,
+  "script": "run_exp.sh",
+  "log": "logs/exp1/train.log",
+  "gpu": "3",
+  "started_at": "2026-12-13T20:41:31+08:00"
+}
+```
+
+- `pid` and `pgid` are integers; `pgid` is the process group id.
+- `process_group` is `true` only when the job was started with `setsid`.
+- `script` is the path given to the launcher; relative paths resolve under
+  `source/`. `log` is relative to the project root.
+- `gpu` may be `null` when no card was selected.
+
+Read the JSON with `cat` and parse it; do not grep for `"pid"`, because
+`json.dumps` may insert a space after the colon.
+
 ## 1. First-time setup
 
 ### 1.1 Test passwordless SSH
+
+Accept the host key once interactively; `BatchMode` cannot answer the prompt:
+
+```bash
+ssh <alias> true
+```
+
+Then test passwordless login:
 
 ```bash
 ssh -o BatchMode=yes <alias> true
@@ -189,7 +231,8 @@ What it does:
 - creates `source/`, `data/`, `logs/`, `.rgpu/jobs/` and the marker if missing;
 - uploads non-excluded files with `tar` over SSH (works on Windows/Linux);
 - deletes files under `source/` that no longer exist locally;
-- never touches `data/`, `logs/`, `outputs/` or other project directories.
+- never touches project-level `data/`, `logs/`, `outputs/` or other
+  directories outside `source/`.
 
 Default excludes are root-anchored:
 
@@ -216,15 +259,24 @@ If the remote directory is non-empty and has no marker, the script refuses.
 Use `--adopt` only after confirming it is yours. If the marker belongs to
 another local path, move the project or pass `--adopt`.
 
+Anything inside `source/` is part of the mirror. If a script writes results to
+`source/outputs/`, the next sync deletes them. Put results in `../outputs` or
+add the path to `.rgpuignore`.
+
 ### Windows
 
 `scripts/sync.py` uses Windows' built-in `tar`; no `rsync` or WSL required.
 
-If you prefer WSL, the equivalent command is:
+If you prefer WSL, this is an approximation (empty directories and symlinks
+behave differently, and it does not write the marker):
 
 ```bash
 rsync -az --delete \
   --exclude '/.git/' --exclude '/.rgpu/' --exclude '/data/' --exclude '/logs/' \
+  --exclude '__pycache__/' --exclude '*.pyc' \
+  --exclude '.pytest_cache/' --exclude '.mypy_cache/' --exclude '.ipynb_checkpoints/' \
+  --exclude '.venv/' --exclude 'venv/' \
+  --exclude '.env' --exclude '.env.*' --exclude '*.pem' --exclude '*.key' \
   ./ <alias>:<remote_root>/<project>/source/
 ```
 
@@ -274,37 +326,46 @@ Put the exact command in a project script, for example `run_exp.sh`:
 
 ```bash
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 
 # CUDA_VISIBLE_DEVICES is set by the launcher; do not hardcode it here.
 echo "START $(date -Is) GPU=${CUDA_VISIBLE_DEVICES:-none}"
-nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits
+nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits || true
 
+# Fail instead of running with the wrong Python environment.
 source /opt/conda/etc/profile.d/conda.sh
 conda activate <env>
 
 python train.py --config configs/exp1.yaml
 ```
 
-Sync it, then launch:
+Sync it, then launch on the server. The launcher must:
+
+1. `cd` into `source/`;
+2. check that the script exists;
+3. start it with `setsid nohup`, so it gets its own process group;
+4. write `.rgpu/jobs/<job>.json` using the schema above.
+
+The core command:
 
 ```bash
-ssh <alias> 'cd <remote_root>/<project>/source && \
-  mkdir -p ../logs/exp1 && \
-  CUDA_VISIBLE_DEVICES=<index> nohup bash run_exp.sh \
-  > ../logs/exp1/train.log 2>&1 & \
-  pid=$!; \
-  printf "{\"job\":\"exp1\",\"pid\":%s,\"log\":\"logs/exp1/train.log\",\"gpu\":\"<index>\",\"started_at\":\"%s\"}\n" \
-    "$pid" "$(date -Is)" > ../.rgpu/jobs/exp1.json'
+cd <remote_root>/<project>/source
+mkdir -p ../logs/exp1
+CUDA_VISIBLE_DEVICES=<index> setsid nohup bash run_exp.sh \
+  > ../logs/exp1/train.log 2>&1 < /dev/null &
+pid=$!
+# with setsid the pgid normally equals pid; confirm it:
+ps -o pgid= -p "$pid"
 ```
 
 The log path is chosen by the project. It can be `logs/exp1/train.log`,
-`logs/2026-12-13/exp1.log`, or anything else. The metadata JSON records it.
+`logs/2026-12-13/exp1.log`, or anything else; record it in the metadata.
 
-Do not try to quote a complex command inline; write a script.
+Do not try to quote a complex command inline; generate a launcher script.
 
 Or use the example helper (it reads `.rgpu/config.json` when `--host/--root`
-are omitted):
+are omitted, refuses a duplicate live job, and checks that the process is still
+alive after 1 second):
 
 ```bash
 bash "$SKILL_DIR/examples/launch_job.sh" --name exp1 --script run_exp.sh
@@ -324,13 +385,14 @@ Or use the example helper:
 bash "$SKILL_DIR/examples/job_status.sh" --name exp1
 ```
 
-Is the process alive?
+Read `pid` from the JSON, then check it:
 
 ```bash
-ssh <alias> 'cd <remote_root>/<project>; \
-  pid=$(grep -o "\"pid\":[0-9]*" .rgpu/jobs/exp1.json | cut -d: -f2); \
-  ps -p "$pid" -o pid,etime,cmd || echo not-running'
+ssh <alias> "ps -p <pid> -o pid,etime,cmd || echo not-running"
 ```
+
+Do not parse the JSON with `grep`; `json.dumps` may insert a space after the
+colon, so `"pid":123` and `"pid": 123` are both possible.
 
 If `ps` prints no process, the job finished or died. Read the recorded log:
 
@@ -360,22 +422,31 @@ ssh <alias> "tail -n 20 <remote_root>/<project>/outputs/exp1/metrics.json"
 
 ## 6. Stop a job
 
-```bash
-ssh <alias> 'cd <remote_root>/<project>; \
-  pid=$(grep -o "\"pid\":[0-9]*" .rgpu/jobs/exp1.json | cut -d: -f2); \
-  kill "$pid"'
-```
-
-Verify:
+Read `pid`, `pgid`, `process_group` and `script` from the metadata first.
+Confirm the PID is still the job:
 
 ```bash
-ssh <alias> 'cd <remote_root>/<project>; \
-  pid=$(grep -o "\"pid\":[0-9]*" .rgpu/jobs/exp1.json | cut -d: -f2); \
-  ps -p "$pid" -o pid,cmd || echo stopped'
+ssh <alias> "ps -p <pid> -o args="
 ```
 
-If child processes remain, use `pkill -P <pid>` or kill the process group;
-ask before killing anything that is not yours.
+If it matches the recorded script, stop the whole group:
+
+```bash
+ssh <alias> "kill -TERM -<pgid>"
+# after a grace period, if the group is still alive:
+ssh <alias> "kill -KILL -<pgid>"
+```
+
+If `process_group` is false, signal the children first, then the parent:
+
+```bash
+ssh <alias> "pkill -TERM -P <pid>; kill -TERM <pid>"
+```
+
+Verify with `ps -p <pid>` and `nvidia-smi`. If the leader is gone but children
+remain, check `pgrep -P <pid>` before declaring it stopped. A job launched
+without `setsid` has no group to clean up, so grandchildren may survive; prefer
+`setsid`. Ask before killing anything that is not yours.
 
 Or use the example helper:
 
@@ -417,6 +488,9 @@ ssh <alias> 'cd <remote_root>/<project>/source && \
     "$pid" > ../.rgpu/jobs/data-<name>.json'
 ```
 
+Download jobs follow the same metadata contract. Add `pgid`, `process_group`
+and `script` if you want `job_status.sh --stop` to manage one.
+
 Check disk first:
 
 ```bash
@@ -441,7 +515,11 @@ ssh <alias> "df -h <remote_root>; df -i <remote_root>"
 ## 10. Safety rules
 
 - Never sync `data/` or `logs/`.
-- Run `python "$SKILL_DIR/scripts/sync.py" --dry-run` before the first `--delete` sync.
+- Run `python "$SKILL_DIR/scripts/sync.py" --dry-run` before the first
+  deletion-enabled sync.
+- Do not sync while a job is running; `source/` is replaced under it.
+- Treat `.rgpu/config.json` as untrusted input. A `host` starting with `-` is
+  an SSH option injection; validate it before use.
 - Never delete a remote non-empty directory without confirmation.
 - Never put passwords or tokens in a command or a log.
 - The server is shared unless the user says otherwise; do not kill other users'

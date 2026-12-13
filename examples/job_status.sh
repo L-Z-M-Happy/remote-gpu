@@ -25,11 +25,11 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --host) HOST="${2:-}"; shift 2 ;;
-    --root) ROOT="${2:-}"; shift 2 ;;
-    --name) NAME="${2:-}"; shift 2 ;;
-    --project) PROJECT="${2:-}"; shift 2 ;;
-    --tail) TAIL="${2:-100}"; shift 2 ;;
+    --host) [[ $# -ge 2 ]] || { echo "ERROR: --host needs a value" >&2; exit 1; }; HOST="$2"; shift 2 ;;
+    --root) [[ $# -ge 2 ]] || { echo "ERROR: --root needs a value" >&2; exit 1; }; ROOT="$2"; shift 2 ;;
+    --name) [[ $# -ge 2 ]] || { echo "ERROR: --name needs a value" >&2; exit 1; }; NAME="$2"; shift 2 ;;
+    --project) [[ $# -ge 2 ]] || { echo "ERROR: --project needs a value" >&2; exit 1; }; PROJECT="$2"; shift 2 ;;
+    --tail) [[ $# -ge 2 ]] || { echo "ERROR: --tail needs a value" >&2; exit 1; }; TAIL="$2"; shift 2 ;;
     --stop) STOP=1; shift ;;
     --logs-only) LOGS_ONLY=1; shift ;;
     --force) FORCE=1; shift ;;
@@ -42,10 +42,26 @@ if [[ -z "$NAME" ]]; then
   usage
   exit 1
 fi
+if ! [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: --name may contain only letters, digits, dot, dash and underscore" >&2
+  exit 1
+fi
 if ! [[ "$TAIL" =~ ^[0-9]+$ ]]; then
   echo "ERROR: --tail must be a number" >&2
   exit 1
 fi
+GRACE="${RGPU_STOP_GRACE:-2}"
+if ! [[ "$GRACE" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: RGPU_STOP_GRACE must be a number of seconds" >&2
+  exit 1
+fi
+
+check_host() {
+  if [[ -z "$1" || "$1" == -* || "$1" =~ [[:space:]] ]]; then
+    echo "ERROR: invalid host: $1" >&2
+    exit 1
+  fi
+}
 
 PY=""
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
@@ -79,8 +95,10 @@ if [[ -z "$HOST" || -z "$ROOT" ]]; then
   echo "ERROR: host/remote_root missing; pass --host/--root or write .rgpu/config.json" >&2
   exit 1
 fi
+check_host "$HOST"
 
 REMOTE_DIR="$ROOT/$PROJECT_NAME"
+REMOTE_SOURCE="$REMOTE_DIR/source"
 REMOTE_META="$REMOTE_DIR/.rgpu/jobs/$NAME.json"
 
 META_JSON="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
@@ -111,8 +129,12 @@ print(
 ' "$META_JSON"
 )
 
-if [[ -z "$PID" ]]; then
-  echo "ERROR: metadata has no pid" >&2
+if ! [[ "$PID" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: metadata pid is missing or not a number" >&2
+  exit 1
+fi
+if [[ -n "$PGID" ]] && ! [[ "$PGID" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: metadata pgid is not a number" >&2
   exit 1
 fi
 if [[ "$LOG_REL" = /* ]]; then
@@ -126,19 +148,38 @@ q() {
 }
 
 if [[ "$STOP" -eq 1 ]]; then
-  [[ "$PGID" =~ ^[0-9]+$ ]] || PGID="$PID"
+  if [[ "$PROCESS_GROUP" == "1" ]]; then
+    if [[ -z "$PGID" ]]; then
+      echo "ERROR: metadata says process_group but has no pgid" >&2
+      exit 1
+    fi
+    if (( PGID <= 1 )); then
+      echo "ERROR: refusing to kill process group $PGID" >&2
+      exit 1
+    fi
+  fi
+
   ARGS="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "ps -p $(q "$PID") -o args= 2>/dev/null || true")" || {
     echo "ERROR: cannot inspect pid $PID on $HOST" >&2
     exit 1
   }
   if [[ -z "${ARGS//[[:space:]]/}" ]]; then
+    if [[ "$PROCESS_GROUP" == "1" ]] && \
+      ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+        "kill -0 -$PGID 2>/dev/null"; then
+      echo "WARNING: leader $PID is gone but process group $PGID is alive" >&2
+      exit 1
+    fi
     echo "not running: $NAME (pid $PID)"
     exit 0
   fi
+
   if [[ -n "$SCRIPT" ]]; then
+    SCRIPT_ABS="$SCRIPT"
+    [[ "$SCRIPT" == /* ]] || SCRIPT_ABS="$REMOTE_SOURCE/$SCRIPT"
     SCRIPT_BASE="$(basename "$SCRIPT")"
-    if [[ "$ARGS" != *"$SCRIPT_BASE"* ]]; then
+    if [[ "$ARGS" != *"$SCRIPT_ABS"* && "$ARGS" != *"$SCRIPT_BASE"* ]]; then
       echo "WARNING: pid $PID does not look like job $NAME ($SCRIPT)" >&2
       echo "  ps: $ARGS" >&2
       if [[ "$FORCE" -ne 1 ]]; then
@@ -153,30 +194,36 @@ if [[ "$STOP" -eq 1 ]]; then
   fi
 
   echo "stopping $NAME (pid $PID) on $HOST"
-  if [[ "$PROCESS_GROUP" == "1" ]] && (( PGID > 1 )); then
+  if [[ "$PROCESS_GROUP" == "1" ]]; then
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -TERM -$PGID 2>/dev/null || true"
-    sleep 2
+    sleep "$GRACE"
     if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 -$PGID 2>/dev/null"; then
       ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
         "kill -KILL -$PGID 2>/dev/null || true"
+      sleep 1
+    fi
+    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -0 -$PGID 2>/dev/null"; then
+      echo "WARNING: process group $PGID still has processes" >&2
+      exit 1
     fi
   else
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "pkill -TERM -P $(q "$PID") 2>/dev/null || true; kill -TERM $(q "$PID") 2>/dev/null || true"
-    sleep 2
+    sleep "$GRACE"
     if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 $(q "$PID") 2>/dev/null"; then
       ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
         "kill -KILL $(q "$PID") 2>/dev/null || true"
+      sleep 1
     fi
-  fi
-
-  if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-    "kill -0 $(q "$PID") 2>/dev/null"; then
-    echo "WARNING: pid $PID still exists; check children/GPU" >&2
-    exit 1
+    if ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -0 $(q "$PID") 2>/dev/null"; then
+      echo "WARNING: pid $PID still exists; check children/GPU" >&2
+      exit 1
+    fi
   fi
   echo "stopped"
   exit 0

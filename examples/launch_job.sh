@@ -28,17 +28,24 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --host) HOST="${2:-}"; shift 2 ;;
-    --root) ROOT="${2:-}"; shift 2 ;;
-    --name) NAME="${2:-}"; shift 2 ;;
-    --script) SCRIPT="${2:-}"; shift 2 ;;
-    --log) LOG_REL="${2:-}"; shift 2 ;;
-    --gpu) GPU_MODE="${2:-auto}"; shift 2 ;;
-    --project) PROJECT="${2:-}"; shift 2 ;;
+    --host) [[ $# -ge 2 ]] || { echo "ERROR: --host needs a value" >&2; exit 1; }; HOST="$2"; shift 2 ;;
+    --root) [[ $# -ge 2 ]] || { echo "ERROR: --root needs a value" >&2; exit 1; }; ROOT="$2"; shift 2 ;;
+    --name) [[ $# -ge 2 ]] || { echo "ERROR: --name needs a value" >&2; exit 1; }; NAME="$2"; shift 2 ;;
+    --script) [[ $# -ge 2 ]] || { echo "ERROR: --script needs a value" >&2; exit 1; }; SCRIPT="$2"; shift 2 ;;
+    --log) [[ $# -ge 2 ]] || { echo "ERROR: --log needs a value" >&2; exit 1; }; LOG_REL="$2"; shift 2 ;;
+    --gpu) [[ $# -ge 2 ]] || { echo "ERROR: --gpu needs a value" >&2; exit 1; }; GPU_MODE="$2"; shift 2 ;;
+    --project) [[ $# -ge 2 ]] || { echo "ERROR: --project needs a value" >&2; exit 1; }; PROJECT="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
 done
+
+check_host() {
+  if [[ -z "$1" || "$1" == -* || "$1" =~ [[:space:]] ]]; then
+    echo "ERROR: invalid host: $1" >&2
+    exit 1
+  fi
+}
 
 if [[ -z "$NAME" || -z "$SCRIPT" ]]; then
   usage
@@ -82,9 +89,11 @@ if [[ -z "$HOST" || -z "$ROOT" ]]; then
   echo "ERROR: host/remote_root missing; pass --host/--root or write .rgpu/config.json" >&2
   exit 1
 fi
+check_host "$HOST"
 
 REMOTE_DIR="$ROOT/$PROJECT_NAME"
 REMOTE_SOURCE="$REMOTE_DIR/source"
+REMOTE_META="$REMOTE_DIR/.rgpu/jobs/$NAME.json"
 [[ -n "$LOG_REL" ]] || LOG_REL="logs/$NAME/train.log"
 
 if [[ "$LOG_REL" = /* ]]; then
@@ -101,6 +110,26 @@ fi
 q() {
   printf '%q' "$1"
 }
+
+EXISTING="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "cat $(q "$REMOTE_META") 2>/dev/null || true" 2>/dev/null)" || true
+if [[ -n "${EXISTING//[[:space:]]/}" ]]; then
+  OLD_PID="$(printf '%s' "$EXISTING" | "$PY" -c '
+import json
+import sys
+try:
+    print(json.load(sys.stdin).get("pid", ""))
+except Exception:
+    print("")
+' 2>/dev/null || true)"
+  if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && \
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      "kill -0 $(q "$OLD_PID") 2>/dev/null"; then
+    echo "ERROR: job $NAME is already running (pid $OLD_PID)" >&2
+    echo "       stop it first, or use a different --name" >&2
+    exit 1
+  fi
+fi
 
 case "$GPU_MODE" in
   auto)
@@ -178,14 +207,21 @@ print(json.dumps({
     "script": sys.argv[6],
     "pgid": int(sys.argv[7]),
     "process_group": sys.argv[8] == "1",
-}, ensure_ascii=False))
+}, ensure_ascii=False, separators=(",", ":")))
 PY
 )"
 
-REMOTE_META="$REMOTE_DIR/.rgpu/jobs/$NAME.json"
 if ! printf '%s\n' "$META" | ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-  "mkdir -p $(q "$REMOTE_DIR/.rgpu/jobs") && cat > $(q "$REMOTE_META")"; then
-  echo "ERROR: job started (pid $PID) but metadata could not be written" >&2
+  "mkdir -p $(q "$REMOTE_DIR/.rgpu/jobs") && \
+   cat > $(q "$REMOTE_META.tmp") && mv $(q "$REMOTE_META.tmp") $(q "$REMOTE_META")"; then
+  echo "ERROR: job started but metadata could not be written" >&2
+  echo "  host:   $HOST" >&2
+  echo "  pid:    $PID" >&2
+  echo "  log:    $LOG_PATH" >&2
+  echo "  gpu:    ${GPU:-none}" >&2
+  echo "  script: $SCRIPT_PATH" >&2
+  echo "  write this JSON by hand:" >&2
+  echo "  $META" >&2
   exit 1
 fi
 

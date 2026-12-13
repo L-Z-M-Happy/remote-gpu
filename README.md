@@ -14,7 +14,8 @@ A small Agent Skill: one Markdown contract, one sync helper, no daemon.
 
 - Syncs local code into `<remote_root>/<project>/source/`.
 - **Local deletions propagate** to the remote `source/`.
-- Keeps `data/`, `logs/` and project-defined outputs on the server.
+- Keeps `data/`, `logs/` and project-defined outputs on the server, outside
+  the mirrored `source/`.
 - Runs long experiments with `nohup`, records the PID and log path.
 - Lets the agent inspect `ps`, `tail`, `nvidia-smi` and output files directly.
 - Defaults to the GPU with the most free memory.
@@ -38,15 +39,24 @@ manifest system, or a CLI. The only required script is `scripts/sync.py`;
 `outputs/`, `checkpoints/`, `runs/`, `eval/`, etc. are project-defined. The
 skill does not create or assume them.
 
+`source/` is an exact mirror. Anything created there that does not exist
+locally is deleted by the next sync; write results to `../outputs` or list the
+path in `.rgpuignore`.
+
+`.rgpu/jobs/<job>.json` records `job`, `pid`, `pgid`, `process_group`,
+`script`, `log`, `gpu` and `started_at`. `SKILL.md` defines the schema; read it
+with `cat` instead of grepping for `"pid"`.
+
 ## Optional helper examples
 
 - `examples/pick_gpu.sh` — print the GPU with the most free memory.
-- `examples/launch_job.sh` — pick a GPU, start `nohup`, write job metadata.
+- `examples/launch_job.sh` — pick a GPU, start `setsid nohup`, write job metadata.
 - `examples/job_status.sh` — show status/logs, or stop a job.
 - `examples/run_exp.sh` — project-side experiment template.
 
-They are reference helpers for bash/WSL/Git Bash; the agent can also use the
-inline commands in `SKILL.md`.
+These are reference templates, not a fixed workflow. The agent generates the
+launcher and status commands that fit the project; the metadata schema and
+safety rules in `SKILL.md` still apply.
 
 ## Install
 
@@ -82,12 +92,14 @@ ssh gpu2 "nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits
 # 5. Launch a background experiment
 ssh gpu2 'cd /data/work/<project>/source && \
   mkdir -p ../logs/exp1 && \
-  CUDA_VISIBLE_DEVICES=<index> nohup bash run_exp.sh \
-  > ../logs/exp1/train.log 2>&1 & \
-  pid=$!; \
-  printf "{\"job\":\"exp1\",\"pid\":%s,\"log\":\"logs/exp1/train.log\",\"gpu\":\"<index>\"}\n" \
-    "$pid" > ../.rgpu/jobs/exp1.json'
+  CUDA_VISIBLE_DEVICES=<index> setsid nohup bash run_exp.sh \
+  > ../logs/exp1/train.log 2>&1 < /dev/null & \
+  echo $!'
 ```
+
+Record the returned PID, its PGID, `process_group`, `script`, `log`, `gpu` and
+start time in `.rgpu/jobs/exp1.json` (schema in `SKILL.md`). Or use
+`examples/launch_job.sh`, which does that in one step.
 
 ## What the agent does
 
@@ -113,8 +125,8 @@ The agent reads `SKILL.md` and executes normal SSH commands:
 python -m unittest discover -s tests
 ```
 
-The shell syntax check runs on Linux/macOS; on Windows it is skipped (run
-`bash -n examples/*.sh` in WSL/Git Bash manually).
+The shell syntax check runs when `bash` is available (Git Bash on Windows); it
+is skipped otherwise.
 
 ## License
 

@@ -6,7 +6,10 @@ This is the only script in the skill. It deliberately does one thing:
 - create the remote project directories and marker;
 - upload non-excluded files with tar over SSH;
 - delete files under source/ that no longer exist locally;
-- never touch data/, logs/, outputs/ or other project-defined directories.
+- never touch project-level data/, logs/ or other directories outside source/.
+
+source/ is an exact mirror. Generated files must live outside it or be listed
+in .rgpuignore, otherwise the next sync deletes them.
 
 No daemon, no scheduler, no host registry, no third-party packages.
 """
@@ -29,7 +32,7 @@ from pathlib import Path
 
 STATE_DIR = ".rgpu"
 DEFAULT_EXCLUDES = [
-    "/.git/",
+    ".git/",
     "/.rgpu/",
     "/data/",
     "/logs/",
@@ -63,6 +66,16 @@ def validate_host(host: str) -> str:
         raise SyncError(f"invalid host: {host!r}")
     if not re.fullmatch(r"[A-Za-z0-9_.@:%\[\]-]+", host):
         raise SyncError(f"invalid host: {host!r}")
+    depth = 0
+    for char in host:
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(0, depth - 1)
+        elif char == ":" and depth == 0:
+            raise SyncError(
+                "host must not include a port; set Port in ~/.ssh/config"
+            )
     return host
 
 
@@ -131,8 +144,32 @@ def load_patterns(project: Path, extra: list[str]) -> list[str]:
                     "list only paths to exclude"
                 )
             patterns.append(line)
+    for pattern in extra:
+        if pattern.strip().startswith("!"):
+            raise SyncError(
+                "negation (!) is not supported; list only paths to exclude"
+            )
     patterns.extend(extra)
     return patterns
+
+
+def match_parts(path: list[str], pattern: list[str]) -> bool:
+    """Match path segments against pattern segments.
+
+    ``*`` stays inside one segment; ``**`` matches any number of segments.
+    """
+    if not pattern:
+        return not path
+    head = pattern[0]
+    if head == "**":
+        if len(pattern) == 1:
+            return True
+        return any(
+            match_parts(path[index:], pattern[1:]) for index in range(len(path) + 1)
+        )
+    if not path or not fnmatch.fnmatchcase(path[0], head):
+        return False
+    return match_parts(path[1:], pattern[1:])
 
 
 def matches(rel: str, pattern: str) -> bool:
@@ -150,13 +187,27 @@ def matches(rel: str, pattern: str) -> bool:
     if not pattern:
         return False
 
-    if anchored or "/" in pattern:
-        if directory:
-            return rel == pattern or rel.startswith(pattern + "/")
-        return fnmatch.fnmatchcase(rel, pattern)
-    # A slashless pattern matches a basename at any depth.
-    parts = rel.split("/")
-    return any(fnmatch.fnmatchcase(part, pattern) for part in parts)
+    parts = [part for part in rel.split("/") if part]
+    wanted = [part for part in pattern.split("/") if part]
+
+    if directory:
+        # A directory pattern matches a path prefix: "outputs/" matches
+        # "outputs/x" and, when unanchored, "src/outputs/x".
+        starts = [0] if anchored else range(len(parts))
+        for start in starts:
+            sub = parts[start:]
+            for end in range(1, len(sub) + 1):
+                if match_parts(sub[:end], wanted):
+                    return True
+        return False
+
+    if anchored:
+        return match_parts(parts, wanted)
+    if "/" in pattern:
+        # Unanchored path pattern: match at any depth.
+        return any(match_parts(parts[index:], wanted) for index in range(len(parts)))
+    # A slashless pattern matches a file or directory name at any depth.
+    return any(fnmatch.fnmatchcase(part, wanted[0]) for part in parts)
 
 
 def excluded(rel: str, patterns: list[str]) -> bool:
@@ -168,7 +219,13 @@ def excluded(rel: str, patterns: list[str]) -> bool:
 
 def collect_files(project: Path, patterns: list[str]) -> list[str]:
     files: list[str] = []
-    for root, dirs, names in os.walk(project, followlinks=False):
+
+    def onerror(exc: OSError) -> None:
+        raise SyncError(
+            f"cannot read {exc.filename or project}: {exc.strerror or exc}"
+        )
+
+    for root, dirs, names in os.walk(project, followlinks=False, onerror=onerror):
         root_path = Path(root)
         rel_root = root_path.relative_to(project).as_posix()
         keep = []
@@ -176,6 +233,9 @@ def collect_files(project: Path, patterns: list[str]) -> list[str]:
             rel = name if rel_root == "." else f"{rel_root}/{name}"
             if "\n" in rel or "\r" in rel:
                 raise SyncError(f"file name contains a newline: {rel!r}")
+            if (root_path / name).is_symlink():
+                print(f"skip symlink dir: {rel}", file=sys.stderr)
+                continue
             if not excluded(rel, patterns):
                 keep.append(name)
         dirs[:] = keep
@@ -191,6 +251,8 @@ def collect_files(project: Path, patterns: list[str]) -> list[str]:
                 continue
             if path.is_file():
                 files.append(rel)
+            else:
+                print(f"skip non-regular file: {rel}", file=sys.stderr)
     return files
 
 
@@ -245,7 +307,7 @@ def ensure_remote(
             )
 
     if dry_run:
-        print("remote: would create/update directories and marker")
+        print("remote: dry-run, directories and marker not changed")
         return
 
     command = (
@@ -329,14 +391,16 @@ def push_tar(
         finally:
             thread.join(timeout=5)
         local_err = b"".join(err_chunks)[-4000:]
-        if local.returncode != 0:
-            raise SyncError(
-                "local tar failed: " + local_err.decode("utf-8", "replace").strip()
-            )
+        # A broken pipe usually means the remote side died first, so report
+        # the remote error before the local tar error.
         if remote.returncode != 0:
             raise SyncError(
                 "remote extraction failed: "
                 + remote_out.decode("utf-8", "replace").strip()
+            )
+        if local.returncode != 0:
+            raise SyncError(
+                "local tar failed: " + local_err.decode("utf-8", "replace").strip()
             )
     finally:
         try:
@@ -398,7 +462,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", help="SSH alias or user@host")
     parser.add_argument("--remote-root", help="remote root, e.g. /data/work")
     parser.add_argument("--exclude", action="append", default=[], help="extra exclude pattern")
-    parser.add_argument("--dry-run", action="store_true", help="show what would change")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list the files that would be uploaded or deleted",
+    )
     parser.add_argument("--no-delete", action="store_true", help="do not delete remote files")
     parser.add_argument("--adopt", action="store_true", help="adopt a non-empty remote dir")
     parser.add_argument("--timeout", type=int, default=3600)
@@ -407,9 +475,13 @@ def main(argv: list[str] | None = None) -> int:
     project = Path(args.project).resolve()
     if not project.is_dir():
         raise SyncError(f"project is not a directory: {project}")
+    if not project.name:
+        raise SyncError(f"project path has no folder name: {project}")
     config = read_json(project / STATE_DIR / "config.json", {})
     if not isinstance(config, dict):
-        config = {}
+        raise SyncError(
+            f"{project / STATE_DIR / 'config.json'} must contain a JSON object"
+        )
     host = args.host or config.get("host") or ""
     remote_root = args.remote_root or config.get("remote_root") or ""
     if not host:
@@ -435,10 +507,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"upload: {len(files)} files")
     print(f"delete: {len(stale)} files" + (" (disabled)" if args.no_delete else ""))
     if args.dry_run:
+        print("dry-run: upload is a full snapshot, not a diff")
         for rel in files[:20]:
             print(f"  + {rel}")
+        if len(files) > 20:
+            print(f"  ... {len(files) - 20} more")
         for rel in stale[:20]:
             print(f"  - {rel}")
+        if len(stale) > 20:
+            print(f"  ... {len(stale) - 20} more")
         print("dry-run: no changes made")
         return 0
 
