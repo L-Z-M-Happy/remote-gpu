@@ -92,6 +92,7 @@ class SyncE2ETest(unittest.TestCase):
         (self.project / ".git" / "config").write_text("git\n", encoding="utf-8")
 
         self.assertEqual(self.sync_project(), 0)
+        self.assertEqual(self.source().parent.name, self.project.name)
         files = self.source_files()
         self.assertIn("keep.py", files)
         self.assertIn("src/data/nested.txt", files)

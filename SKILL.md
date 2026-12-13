@@ -71,6 +71,10 @@ stops the process group; use `--force` only when you are sure.
   `"remote_root"` in `.rgpu/config.json`. There is no default remote path.
 - **Remote project folder:** `<remote_root>/<local_project_name>/`, where
   `<local_project_name>` is the folder name of the local project root.
+- **Project name:** the folder name of the local project root. There is no
+  separate project-name setting: if the current directory is `myproj`, the
+  remote folder is `<remote_root>/myproj/`. To use another name, rename the
+  local folder or point `--project` at it.
 
 `gpu2`, `/data/work`, `D:\work\...`, and `/root/lzm_workspace/...` in examples
 are placeholders; replace them with the user's host and paths.

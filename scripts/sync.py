@@ -500,7 +500,11 @@ def main(argv: list[str] | None = None) -> int:
         prog="sync.py",
         description="Sync local code into <remote>/<project>/source with deletions.",
     )
-    parser.add_argument("--project", default=".", help="local project root")
+    parser.add_argument(
+        "--project",
+        default=".",
+        help="local project root; its folder name names the remote folder",
+    )
     parser.add_argument("--host", help="SSH alias or user@host")
     parser.add_argument("--remote-root", help="remote root, e.g. /data/work")
     parser.add_argument("--exclude", action="append", default=[], help="extra exclude pattern")
