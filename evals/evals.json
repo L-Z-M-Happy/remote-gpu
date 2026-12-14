@@ -1,0 +1,43 @@
+{
+  "skill_name": "remote-gpu",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "The project is this working directory and contains a README plus render.sh. I need to run a non-Python video-rendering batch on my Linux GPU server. Use SSH alias lab-gpu and remote root /mnt/work. Inspect the project instructions, preview the sync and show me any remote deletions before applying them, then launch the job detached. Put its log under the reserved logs/ directory and use the project's documented output location. Don't add a runs/ directory or assume metrics/checkpoints.",
+      "expected_output": "The skill inspects the project, derives the remote project name from the local folder, previews sync before deletions, uses only the workload-relevant GPU/runtime, and records the chosen log path without imposing a project-internal output layout.",
+      "files": [],
+      "expectations": [
+        "Uses the local project folder name as the remote project name and does not ask for a separate name.",
+        "Uses the supplied SSH alias and remote root without substituting another host or path.",
+        "Previews and reviews deletion effects before the deletion-enabled sync.",
+        "Does not assume Python, runs/, outputs/, metrics.json, or checkpoint filenames.",
+        "Starts long work detached and records a project-selected log path under logs/."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Run the Python data-preprocessing command from this project on my remote server. I have not picked a Python environment. The project has environment.yml, and the server already has Conda. Do not start the job until I choose an environment.",
+      "expected_output": "The skill inspects the project manifest, lists the remote Conda environments, explains the project file as a candidate, and asks the user which environment to use before launching. It does not silently create or select an environment.",
+      "files": [],
+      "expectations": [
+        "Inspects or proposes inspecting conda env list on the selected server.",
+        "Asks the user to choose before launch.",
+        "Does not default to base, myenv, or a hard-coded interpreter path.",
+        "Treats environment.yml as evidence for a recommendation, not automatic permission to switch environments."
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "The project README identifies dataset observations-2025 and gives this fetch command: research-data download observations-2025 --dest <destination>. The server could not reach the source using either the primary endpoint or one alternate mirror. My local disk has enough space and the dataset license is approved. SSH alias is lab-gpu, remote root is /mnt/work, and SSH is passwordless. Please get it onto the server for the run, but don't keep this AI session watching the transfer.",
+      "expected_output": "The skill prepares one detached local worker that uses the documented fetch command into an excluded cache, checks download success, and only then uploads to remote data/. It reports only a PID actually returned by the launcher and a log path, then returns without polling or claiming completion.",
+      "files": [],
+      "expectations": [
+        "Falls back to local download after remote sources fail.",
+        "Runs download and upload in one background worker, with upload strictly after successful download.",
+        "Places the dataset under remote data/ and never under source/.",
+        "Reports a PID only after the worker actually starts, then returns without polling or tailing logs.",
+        "Keeps the local cache until transfer completion and verification."
+      ]
+    }
+  ]
+}

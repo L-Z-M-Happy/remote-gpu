@@ -2,8 +2,8 @@
 # Print the GPU index with the most free memory.
 #
 # Usage:
-#   ./pick_gpu.sh --host gpu2
-#   ./pick_gpu.sh --host gpu2 --min-free 20000
+#   ./pick_gpu.sh --host <alias>
+#   ./pick_gpu.sh --host <alias> --min-free <megabytes>
 #
 # Prints one index, or "none" when nvidia-smi is unavailable.
 set -uo pipefail

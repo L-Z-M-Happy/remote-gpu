@@ -2,9 +2,9 @@
 # Launch a project script on a remote GPU with nohup.
 #
 # Usage:
-#   ./launch_job.sh --name exp1 --script run_exp.sh
-#   ./launch_job.sh --host gpu2 --root /data/work --name exp1 \
-#     --script run_exp.sh --log logs/exp1/train.log --gpu 3
+#   ./launch_job.sh --name <job> --script <runner> --log <chosen-log-path>
+#   ./launch_job.sh --host <alias> --root <remote-root> --project <local-root> \
+#     --name <job> --script <runner> --log <chosen-log-path> --gpu <index>
 #
 # The script:
 #   - reads .rgpu/config.json when --host/--root are omitted;
@@ -29,7 +29,7 @@ PYTHON_PATH=""
 
 usage() {
   echo "usage: $0 --name NAME --script SCRIPT [--host ALIAS] [--root PATH]" >&2
-  echo "       [--log logs/NAME/train.log] [--gpu auto|none|INDEX]" >&2
+  echo "       --log PROJECT_SELECTED_PATH [--gpu auto|none|INDEX]" >&2
   echo "       [--python /absolute/python] [--project DIR]" >&2
 }
 
@@ -56,6 +56,11 @@ check_host() {
 }
 
 if [[ -z "$NAME" || -z "$SCRIPT" ]]; then
+  usage
+  exit 1
+fi
+if [[ -z "$LOG_REL" ]]; then
+  echo "ERROR: --log is required; choose a project-specific path under logs/" >&2
   usage
   exit 1
 fi
@@ -108,7 +113,6 @@ fi
 REMOTE_DIR="$ROOT/$PROJECT_NAME"
 REMOTE_SOURCE="$REMOTE_DIR/source"
 REMOTE_META="$REMOTE_DIR/.rgpu/jobs/$NAME.json"
-[[ -n "$LOG_REL" ]] || LOG_REL="logs/$NAME/train.log"
 
 if [[ "$LOG_REL" = /* ]]; then
   LOG_PATH="$LOG_REL"

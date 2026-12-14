@@ -239,6 +239,8 @@ class HelperExecutionTest(unittest.TestCase):
             "exp1",
             "--script",
             "run.sh",
+            "--log",
+            "logs/exp1.log",
             "--gpu",
             "none",
         )
@@ -258,6 +260,8 @@ class HelperExecutionTest(unittest.TestCase):
             "exp1",
             "--script",
             "run.sh",
+            "--log",
+            "logs/exp1.log",
             "--gpu",
             "none",
         ]
@@ -268,9 +272,8 @@ class HelperExecutionTest(unittest.TestCase):
         self.assertEqual(meta["pgid"], 40001)
         self.assertTrue(meta["process_group"])
         self.assertEqual(meta["script"], "run.sh")
-        self.assertTrue(
-            (self.remote_project / "logs" / "exp1" / "train.log").is_file()
-        )
+        self.assertEqual(meta["log"], "logs/exp1.log")
+        self.assertTrue((self.remote_project / "logs" / "exp1.log").is_file())
 
         second = self.run_script("launch_job.sh", *launch_args)
         self.assertEqual(second.returncode, 1)
@@ -289,6 +292,8 @@ class HelperExecutionTest(unittest.TestCase):
             "exp1",
             "--script",
             "run.sh",
+            "--log",
+            "logs/exp1.log",
             "--gpu",
             "none",
             "--python",
@@ -317,12 +322,35 @@ class HelperExecutionTest(unittest.TestCase):
             "exp1",
             "--script",
             "nope.sh",
+            "--log",
+            "logs/exp1.log",
             "--gpu",
             "none",
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("script not found", result.stderr)
         self.assertFalse(self.meta_path.exists())
+
+    def test_log_path_is_required(self) -> None:
+        result = self.run_script(
+            "launch_job.sh",
+            "--project",
+            str(self.project),
+            "--host",
+            "fake",
+            "--root",
+            self.remote.as_posix(),
+            "--name",
+            "exp1",
+            "--script",
+            "run.sh",
+            "--gpu",
+            "none",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--log is required", result.stderr)
+        self.assertFalse(self.meta_path.exists())
+        self.assertFalse(any(call["cmd"] == "bash -s" for call in self.state()["calls"]))
 
 
 if __name__ == "__main__":
