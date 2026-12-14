@@ -98,6 +98,8 @@ class HelperExecutionTest(unittest.TestCase):
         self.env["RGPU_SSH"] = posix_path(ssh_wrapper(self.base, Path(sys.executable)))
         self.env["RGPU_PYTHON"] = posix_path(Path(sys.executable))
         self.env["RGPU_FAKE_STATE"] = str(self.state_path)
+        self.env["RGPU_FAKE_ROOT"] = str(self.remote)
+        self.env["RGPU_SSH_ARGV"] = json.dumps([sys.executable, str(FAKE_SSH)])
         self.env["RGPU_STOP_GRACE"] = "0"
 
     def tearDown(self) -> None:
@@ -120,7 +122,7 @@ class HelperExecutionTest(unittest.TestCase):
             "--host",
             "fake",
             "--root",
-            self.remote.as_posix(),
+            "/rgpu-test",
             "--name",
             "exp1",
             *extra,
@@ -234,7 +236,7 @@ class HelperExecutionTest(unittest.TestCase):
             "--host",
             "fake",
             "--root",
-            self.remote.as_posix(),
+            "/rgpu-test",
             "--name",
             "exp1",
             "--script",
@@ -255,7 +257,7 @@ class HelperExecutionTest(unittest.TestCase):
             "--host",
             "fake",
             "--root",
-            self.remote.as_posix(),
+            "/rgpu-test",
             "--name",
             "exp1",
             "--script",
@@ -288,7 +290,7 @@ class HelperExecutionTest(unittest.TestCase):
             "--host",
             "fake",
             "--root",
-            self.remote.as_posix(),
+            "/rgpu-test",
             "--name",
             "quick",
             "--script",
@@ -329,7 +331,7 @@ class HelperExecutionTest(unittest.TestCase):
             "--host",
             "fake",
             "--root",
-            self.remote.as_posix(),
+            "/rgpu-test",
             "--name",
             "exp1",
             "--script",
@@ -359,7 +361,7 @@ class HelperExecutionTest(unittest.TestCase):
             "--host",
             "fake",
             "--root",
-            self.remote.as_posix(),
+            "/rgpu-test",
             "--name",
             "exp1",
             "--script",
@@ -381,7 +383,7 @@ class HelperExecutionTest(unittest.TestCase):
             "--host",
             "fake",
             "--root",
-            self.remote.as_posix(),
+            "/rgpu-test",
             "--name",
             "exp1",
             "--script",
@@ -393,6 +395,76 @@ class HelperExecutionTest(unittest.TestCase):
         self.assertIn("--log is required", result.stderr)
         self.assertFalse(self.meta_path.exists())
         self.assertFalse(any(call["cmd"] == "bash -s" for call in self.state()["calls"]))
+
+    def test_launch_refreshes_server_profile(self) -> None:
+        result = self.run_script(
+            "launch_job.sh",
+            *self.args(),
+            "--script",
+            "run.sh",
+            "--log",
+            "logs/exp1.log",
+            "--gpu",
+            "none",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        output = self.project / ".rgpu" / "server.md"
+        self.assertTrue(output.is_file(), result.stderr + result.stdout)
+        text = output.read_text(encoding="utf-8")
+        self.assertIn("Remote Server Profile", text)
+        self.assertIn("run.sh", text)
+
+    def test_status_refreshes_server_profile(self) -> None:
+        self.write_meta()
+        self.set_proc()
+        result = self.run_script("job_status.sh", *self.args("--stop"))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        output = self.project / ".rgpu" / "server.md"
+        self.assertTrue(output.is_file(), result.stderr + result.stdout)
+        self.assertIn("Remote Server Profile", output.read_text(encoding="utf-8"))
+
+    def test_launch_reads_environment_from_config(self) -> None:
+        (self.project / ".rgpu").mkdir(exist_ok=True)
+        (self.project / ".rgpu" / "config.json").write_text(
+            json.dumps(
+                {
+                    "host": "fake",
+                    "remote_root": "/rgpu-test",
+                    "conda_env": "train-env",
+                    "python": "/opt/conda/envs/train-env/bin/python",
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_script(
+            "launch_job.sh",
+            *self.args(),
+            "--script",
+            "run.sh",
+            "--log",
+            "logs/exp1.log",
+            "--gpu",
+            "none",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["conda_env"], "train-env")
+        self.assertEqual(meta["python"], "/opt/conda/envs/train-env/bin/python")
+        launch_calls = [
+            call for call in self.state()["calls"] if call["cmd"] == "bash -s"
+        ]
+        self.assertTrue(
+            any(
+                "export PYTHON=/opt/conda/envs/train-env/bin/python" in call["stdin"]
+                for call in launch_calls
+            ),
+            launch_calls,
+        )
+        profile_text = (self.project / ".rgpu" / "server.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Conda environment: `train-env`", profile_text)
+        self.assertIn("Python: `/opt/conda/envs/train-env/bin/python`", profile_text)
 
 
 if __name__ == "__main__":

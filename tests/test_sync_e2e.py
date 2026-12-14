@@ -128,6 +128,15 @@ class SyncE2ETest(unittest.TestCase):
         self.assertNotIn("new.py", self.source_files())
         self.assertIn("dry-run", out.getvalue())
 
+    def test_sync_refreshes_server_profile(self) -> None:
+        (self.project / "keep.py").write_text("print(1)\n", encoding="utf-8")
+        self.assertEqual(self.sync_project(), 0)
+        output = self.project / ".rgpu" / "server.md"
+        self.assertTrue(output.is_file(), "server profile was not created")
+        text = output.read_text(encoding="utf-8")
+        self.assertIn("Remote Server Profile", text)
+        self.assertIn("keep.py", text)
+
     def test_file_directory_changes(self) -> None:
         thing = self.project / "thing"
         thing.write_text("file\n", encoding="utf-8")

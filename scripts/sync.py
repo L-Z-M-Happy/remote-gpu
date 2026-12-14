@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Sync a local project into <remote>/<project>/source with deletions.
 
-This is the only script in the skill. It deliberately does one thing:
+The sync entry point. It deliberately does one thing:
 
 - create the remote project directories and marker;
 - use rsync over SSH on Linux clients and a tar stream on Windows clients;
 - delete files under source/ that no longer exist locally;
-- never touch project-level data/, logs/ or other directories outside source/.
+- never touch project-level data/, logs/ or other directories outside source/;
+- refresh the local server profile after a successful sync.
 
 source/ is an exact mirror. Generated files must live outside it or be listed
 in .rgpuignore, otherwise the next sync deletes them.
@@ -160,11 +161,17 @@ def ssh_session(host: str):
                 "cannot open SSH control connection: "
                 + (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
             )
+        previous_control = os.environ.get("RGPU_SSH_CONTROL_PATH")
         SSH_CONTROL_PATH = socket_path
+        os.environ["RGPU_SSH_CONTROL_PATH"] = socket_path
         try:
             yield
         finally:
             SSH_CONTROL_PATH = None
+            if previous_control is None:
+                os.environ.pop("RGPU_SSH_CONTROL_PATH", None)
+            else:
+                os.environ["RGPU_SSH_CONTROL_PATH"] = previous_control
             try:
                 subprocess.run(
                     [*ssh_command(), "-S", socket_path, "-O", "exit", host],
@@ -907,6 +914,35 @@ def sync_files(
     return 0
 
 
+def refresh_server_profile(project: Path, host: str, remote_root: str) -> None:
+    script = Path(__file__).resolve().with_name("server_profile.py")
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--project",
+                str(project),
+                "--host",
+                host,
+                "--remote-root",
+                remote_root,
+                "--quiet",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"warning: server profile was not updated: {exc}", file=sys.stderr)
+        return
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        if not detail:
+            detail = f"exit code {proc.returncode}"
+        print(f"warning: server profile was not updated: {detail}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sync.py",
@@ -927,6 +963,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-delete", action="store_true", help="do not delete remote files")
     parser.add_argument("--adopt", action="store_true", help="adopt a non-empty remote dir")
+    parser.add_argument(
+        "--no-profile",
+        action="store_true",
+        help="do not refresh the local .rgpu/server.md profile",
+    )
     parser.add_argument("--timeout", type=int, default=3600)
     args = parser.parse_args(argv)
 
@@ -959,7 +1000,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SyncError("Linux client sync requires local rsync on PATH")
 
     with ssh_session(host):
-        return sync_files(
+        result = sync_files(
             host,
             remote_dir,
             project,
@@ -971,6 +1012,9 @@ def main(argv: list[str] | None = None) -> int:
             args.timeout,
             use_rsync,
         )
+        if result == 0 and not args.dry_run and not args.no_profile:
+            refresh_server_profile(project, host, remote_root)
+        return result
 
 
 if __name__ == "__main__":

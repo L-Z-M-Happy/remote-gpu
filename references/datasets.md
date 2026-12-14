@@ -129,3 +129,7 @@ asks for cleanup.
 
 Never place a dataset under `source/`, put credentials in a worker or log, or
 delete existing remote data to make room without the user's approval.
+
+After a dataset is downloaded or published, refresh the local server profile
+with `scripts/server_profile.py` so `.rgpu/server.md` reflects the updated
+remote `data/` tree.

@@ -105,7 +105,27 @@ fi
 check_host "$HOST"
 
 rgpu_ssh_session_start "$HOST" || exit 1
-trap 'rgpu_ssh_session_stop' EXIT
+refresh_server_profile() {
+  local profile_project="$PROJECT"
+  local profile_script="$SCRIPT_DIR/../scripts/server_profile.py"
+  if command -v cygpath >/dev/null 2>&1; then
+    profile_project="$(cygpath -w "$PROJECT")"
+    profile_script="$(cygpath -w "$SCRIPT_DIR/../scripts/server_profile.py")"
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+      "$PY" "$profile_script" \
+      --project "$profile_project" --host "$HOST" --remote-root "$ROOT" --quiet \
+      >/dev/null 2>&1 || true
+  else
+    "$PY" "$profile_script" \
+      --project "$PROJECT" --host "$HOST" --remote-root "$ROOT" --quiet \
+      >/dev/null 2>&1 || true
+  fi
+}
+rgpu_cleanup() {
+  refresh_server_profile
+  rgpu_ssh_session_stop
+}
+trap 'rgpu_cleanup' EXIT
 
 REMOTE_DIR="$ROOT/$PROJECT_NAME"
 REMOTE_SOURCE="$REMOTE_DIR/source"

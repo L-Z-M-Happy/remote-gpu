@@ -48,17 +48,39 @@ private key. If the runtime cannot handle the password privately or
 interactively, ask the user to complete that one authentication prompt in a
 terminal and resume with the passwordless test.
 
-Store the explicit host and remote root in the project config when useful:
+Store the explicit host and remote root in the project config when useful. For
+Python workloads, also record the environment chosen by the user and its remote
+interpreter (omit those keys for non-Python workloads):
 
 ```json
 {
   "host": "<user-ssh-alias>",
-  "remote_root": "<user-chosen-absolute-linux-path>"
+  "remote_root": "<user-chosen-absolute-linux-path>",
+  "conda_env": "<chosen-conda-env>",
+  "python": "<remote-absolute-python-path>"
 }
 ```
 
 Command-line values override this file. Never insert a default host or remote
-root.
+root. Never invent a Conda environment or interpreter; record only the user's
+explicit choice.
+
+The local project also keeps a generated `.rgpu/server.md` server profile. Read
+it first when you need the host mapping, chosen Conda environment, or remote
+directory layout. It is refreshed automatically after sync, launch, and
+status/stop, and can be refreshed manually:
+
+```bash
+python "$SKILL_DIR/scripts/server_profile.py" --project "$PROJECT_ROOT" \
+  --host "$SSH_ALIAS" --remote-root "$REMOTE_ROOT" \
+  --conda-env "$CONDA_ENV" --python "$PYTHON_PATH"
+```
+
+`--conda-env` and `--python` persist in `.rgpu/config.json`; without them the
+script uses the existing config. `--tree-depth` (default 4), `--max-entries`
+(default 300), `--output`, and `--quiet` are optional. The tree is a
+depth-limited remote snapshot. If the remote query fails, the previous profile
+is left unchanged.
 
 ## 2. Sync the project
 
@@ -113,7 +135,9 @@ python "$SKILL_DIR/scripts/sync.py" --project "$PROJECT_ROOT" \
 The script creates `source/`, `data/`, `logs/`, `.rgpu/jobs/`, and the hidden
 `.rgpu-remote.json` marker. It removes stale files only under `source/`; it
 never syncs or prunes remote `data/` or `logs/`. An unmarked non-empty target
-requires `--adopt` only after confirming ownership.
+requires `--adopt` only after confirming ownership. After a successful
+non-dry-run sync it refreshes `.rgpu/server.md`; pass `--no-profile` to skip
+that local refresh.
 
 Linux rsync compares and transfers only changed files; the Windows tar path
 sends the full regular-file snapshot. Neither path transfers symlinks or empty
@@ -148,6 +172,10 @@ For Python workloads:
   chosen runtime in the generated project runner. If the user chose a
   container, generate a container-aware runner rather than treating an image
   name as a Python executable path.
+- Record the chosen `conda_env` and remote `python` in `.rgpu/config.json` (or
+  with `server_profile.py --conda-env/--python`) so `.rgpu/server.md` shows
+  them. `launch_job.sh` uses `--python` when given and otherwise falls back to
+  the config's `python`.
 
 For GPU work, use the GPU index named by the user. Otherwise inspect
 `nvidia-smi` and choose a card with enough free memory. Do not claim a GPU is
@@ -192,13 +220,17 @@ jobs from that record. It keeps a stable wrapper PID even if the runner uses
 `exec`, so stopping the job does not depend on the runner's final process name.
 
 The optional launcher expects a Bash runner; `--python` exports `PYTHON` for
-that runner and does not turn a Python source file into a shell script.
+that runner and does not turn a Python source file into a shell script. If
+`--python` is omitted, the launcher reads `python` from `.rgpu/config.json`;
+it records `conda_env` in job metadata when configured. A successful launch
+refreshes `.rgpu/server.md`.
 On Linux clients, `launch_job.sh` and `job_status.sh` open one temporary SSH
 control connection for their multiple remote commands. `pick_gpu.sh` reuses it
 when called by the launcher; when run alone it makes only one SSH call and
 does not start a master connection. The status helper groups exit-code, process,
 GPU, and log-tail queries into one remote command; its metadata read remains a
-separate command. Windows Git Bash keeps normal SSH behavior.
+separate command. `job_status.sh` refreshes `.rgpu/server.md` on exit, including
+after `--stop`. Windows Git Bash keeps normal SSH behavior.
 `examples/run_exp.sh` is a Python-only invocation pattern. It requires an
 explicit `PYTHON` and command; it does not select an environment or assume a
 particular project entry point.

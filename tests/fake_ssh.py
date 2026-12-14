@@ -225,8 +225,43 @@ def handle_status(state: dict, command: str) -> tuple[bytes, int]:
         return b"fake ssh: bad status query\n", 1
 
 
+def handle_profile(command: str) -> tuple[bytes, int]:
+    path = first_path(command, r"cd")
+    if not path:
+        return b"", 1
+    root = local_path(path)
+    if not root.is_dir():
+        return b"fake ssh: cd failed\n", 1
+    depth_match = re.search(r"-maxdepth (\d+)", command)
+    limit_match = re.search(r"head -z -n (\d+)", command)
+    depth = int(depth_match.group(1)) if depth_match else 4
+    limit = int(limit_match.group(1)) if limit_match else 301
+    records: list[bytes] = []
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            rel_dir = Path(dirpath).relative_to(root)
+            current_depth = 0 if rel_dir == Path(".") else len(rel_dir.parts)
+            for name in sorted([*dirnames, *filenames]):
+                entry = Path(dirpath) / name
+                rel = "./" + entry.relative_to(root).as_posix()
+                kind = "d" if entry.is_dir() and not entry.is_symlink() else "f"
+                records.append(kind.encode() + b"\t" + rel.encode("utf-8") + b"\0")
+            if current_depth + 1 >= depth:
+                dirnames[:] = []
+    body = (
+        b"__RGPU_PROFILE_BEGIN__\x00"
+        + b"".join(records[:limit])
+        + b"__RGPU_PROFILE_END__\x00"
+    )
+    return body, 0
+
+
 def handle(state: dict, command: str, stdin: bytes) -> tuple[bytes, int]:
     command = command.strip()
+
+    if "__RGPU_PROFILE_BEGIN__" in command:
+        return handle_profile(command)
 
     if "__RGP_MARKER__" in command:
         path = first_path(command, r"cat")

@@ -26,6 +26,7 @@ LOG_REL=""
 GPU_MODE="auto"
 PROJECT="."
 PYTHON_PATH=""
+CONDA_ENV=""
 
 usage() {
   echo "usage: $0 --name NAME --script SCRIPT [--host ALIAS] [--root PATH]" >&2
@@ -106,6 +107,10 @@ if [[ -z "$HOST" || -z "$ROOT" ]]; then
   exit 1
 fi
 check_host "$HOST"
+if [[ -z "$PYTHON_PATH" ]]; then
+  PYTHON_PATH="$(config_value python)"
+fi
+CONDA_ENV="$(config_value conda_env)"
 if [[ -n "$PYTHON_PATH" && "$PYTHON_PATH" != /* ]]; then
   echo "ERROR: --python must be an absolute remote path" >&2
   exit 1
@@ -246,7 +251,7 @@ fi
 # its result after metadata is written.
 
 STARTED="$(date -Is)"
-META="$("$PY" - "$NAME" "$PID" "$LOG_REL" "$GPU" "$STARTED" "$SCRIPT" "$PGID" "$SETSID" "$EXIT_REL" "$PYTHON_PATH" <<'PY'
+META="$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$PY" - "$NAME" "$PID" "$LOG_REL" "$GPU" "$STARTED" "$SCRIPT" "$PGID" "$SETSID" "$EXIT_REL" "$PYTHON_PATH" "$CONDA_ENV" <<'PY'
 import json
 import sys
 print(json.dumps({
@@ -260,6 +265,7 @@ print(json.dumps({
     "process_group": sys.argv[8] == "1",
     "exit_file": sys.argv[9],
     "python": sys.argv[10] or None,
+    "conda_env": sys.argv[11] or None,
 }, ensure_ascii=False, separators=(",", ":")))
 PY
 )"
@@ -276,6 +282,24 @@ if ! printf '%s\n' "$META" | rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o L
   echo "  write this JSON by hand:" >&2
   echo "  $META" >&2
   exit 1
+fi
+
+refresh_server_profile() {
+  local profile_project="$PROJECT"
+  local profile_script="$SCRIPT_DIR/../scripts/server_profile.py"
+  if command -v cygpath >/dev/null 2>&1; then
+    profile_project="$(cygpath -w "$PROJECT")"
+    profile_script="$(cygpath -w "$SCRIPT_DIR/../scripts/server_profile.py")"
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+      "$PY" "$profile_script" \
+      --project "$profile_project" --host "$HOST" --remote-root "$ROOT" --quiet
+  else
+    "$PY" "$profile_script" \
+      --project "$PROJECT" --host "$HOST" --remote-root "$ROOT" --quiet
+  fi
+}
+if ! refresh_server_profile; then
+  echo "warning: server profile was not updated" >&2
 fi
 
 echo "job: $NAME"

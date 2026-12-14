@@ -43,6 +43,7 @@ not assume a machine-learning stack or directories such as `runs/` or
 | Remote jobs | Starts long commands detached and records process and log details. |
 | GPU selection | Uses the user's chosen GPU, or inspects availability when the job needs one. |
 | Python choice | Honors the user's environment; asks before selecting or installing one. |
+| Server profile | Writes local `.rgpu/server.md` with the project/server mapping, chosen Conda environment, Python path, and remote directory tree; refreshes after sync, launch, and status/stop. |
 | Dataset fallback | Tries the server first; if blocked, chains local download then upload in one background worker. |
 | Project layout | Reserves `source/`, `data/`, and `logs/`; leaves internal structure to the project. |
 
@@ -86,12 +87,16 @@ Set the skill-folder variable for the shell you are using. Run from the local
 project root, or pass its path with `--project`.
 
 Create `.rgpu/config.json` in the local project with the SSH alias and the
-remote root chosen by the user:
+remote root chosen by the user. For Python workloads, also record the chosen
+environment and its remote interpreter; non-Python projects may omit those two
+keys:
 
 ```json
 {
   "host": "<user-ssh-alias>",
-  "remote_root": "<user-chosen-absolute-linux-path>"
+  "remote_root": "<user-chosen-absolute-linux-path>",
+  "conda_env": "<chosen-conda-env>",
+  "python": "<remote-absolute-python-path>"
 }
 ```
 
@@ -130,6 +135,28 @@ exit code under `.rgpu/jobs/`; `job_status.sh` reports `finished` or `failed`
 from that record, including jobs that finish immediately. A stable wrapper
 keeps stop commands usable when the project runner uses `exec`.
 
+## Server profile
+
+The local project keeps a generated `.rgpu/server.md` describing the SSH host,
+remote project paths, chosen Conda environment and Python path, and a
+depth-limited snapshot of the remote project directory tree. Local AI agents
+should read it before asking about the server or environment.
+
+`sync.py`, `launch_job.sh`, and `job_status.sh` refresh the profile after
+successful operations. Refresh it manually after remote-side changes, or record
+the chosen environment:
+
+```bash
+python "$SKILL_DIR/scripts/server_profile.py" --project "$PROJECT_ROOT" \
+  --host "$SSH_ALIAS" --remote-root "$REMOTE_ROOT" \
+  --conda-env "$CONDA_ENV" --python "$PYTHON_PATH"
+```
+
+`--conda-env` and `--python` persist in `.rgpu/config.json`. `--tree-depth`
+(default 4), `--max-entries` (default 300), `--output`, and `--quiet` are
+optional. A failed refresh leaves the previous profile untouched. `sync.py
+--no-profile` skips its automatic refresh.
+
 ## Datasets
 
 Prefer downloading directly to remote `data/` in a detached server job. When
@@ -164,8 +191,9 @@ Run the suite with:
 python -m unittest discover -s tests
 ```
 
-The tests exercise sync validation, fake-SSH helper execution, and real local
-filesystem behavior for deletion propagation and file/directory type changes.
+The tests exercise sync validation, server profile generation, fake-SSH helper
+execution, and real local filesystem behavior for deletion propagation and
+file/directory type changes.
 
 ## License
 
