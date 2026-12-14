@@ -58,11 +58,14 @@ worker script that performs these steps in order:
 
 1. download to `.rgpu/cache/<dataset-name>/`;
 2. stop with a non-zero exit if the downloader fails or the expected payload is
-   missing;
-3. only after success, create the remote destination and upload the complete
-   cache to `<remote-project>/data/<dataset-name>/`;
-4. stop with a non-zero exit if the upload fails. Do not launch upload as a
-   separate job before download completion.
+   missing; validate known checksums or the expected manifest rather than merely
+   finding a non-empty cache left by an earlier attempt;
+3. only after success, upload to a unique staging location under remote `data/`;
+4. verify the remote checksum or manifest before publishing it at the intended
+   `<remote-project>/data/<dataset-name>/` location. Do not overwrite an existing
+   dataset without approval. Stop non-zero on download, upload, or verification
+   failure and retain the cache for retry. Do not launch upload as a separate
+   job before download completion.
 
 Before starting, check local free space and remote free space. If the remote
 destination already contains files, inspect them and preserve them; do not
@@ -91,11 +94,16 @@ before launching. Persist the returned PID, both log paths, destination, and
 worker path in local `.rgpu/` state so a later status request can find them.
 
 ```powershell
+$shellPath = (Get-Process -Id $PID).Path
 $arguments = '-NoProfile -File "' + $WORKER_SCRIPT + '"'
-$process = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments `
+$process = Start-Process -FilePath $shellPath -ArgumentList $arguments `
   -RedirectStandardOutput $LOCAL_LOG -RedirectStandardError $ERROR_LOG -PassThru
 "pid=$($process.Id) log=$LOCAL_LOG"
 ```
+
+Use the PowerShell runtime that prepared the worker, so its commands and
+modules are available in the child. Do not assume a separate legacy
+`powershell.exe` installation exposes the same commands as `pwsh`.
 
 Tell the user the local PID, local log, and remote destination, then return
 control. Do not repeatedly check process state or tail the log. If another
@@ -105,7 +113,9 @@ when the user says the transfer is ready or asks for a status check.
 Only report that the worker started after `nohup`/`Start-Process` actually
 returns. A planned command does not prove the download or upload completed; say
 it is running or pending, and claim completion or verification only after
-checking the worker's actual exit/status evidence.
+checking the worker's actual exit/status evidence. An upload that failed or
+has not passed verification is partial data; do not start a dependent workload
+against it just because a directory exists.
 
 Keep the local cache until the transfer has finished and the remote copy is
 verified. For a single archive or file, compare SHA-256 checksums. For a

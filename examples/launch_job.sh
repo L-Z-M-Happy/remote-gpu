@@ -113,6 +113,8 @@ fi
 REMOTE_DIR="$ROOT/$PROJECT_NAME"
 REMOTE_SOURCE="$REMOTE_DIR/source"
 REMOTE_META="$REMOTE_DIR/.rgpu/jobs/$NAME.json"
+EXIT_REL=".rgpu/jobs/$NAME.exit"
+EXIT_PATH="$REMOTE_DIR/$EXIT_REL"
 
 if [[ "$LOG_REL" = /* ]]; then
   LOG_PATH="$LOG_REL"
@@ -184,20 +186,28 @@ case "$GPU_MODE" in
     ;;
 esac
 
+JOB_WRAPPER="$(cat <<'JOB'
+trap 'code=$?; printf "%s\n" "$code" > "$2.tmp" && mv -- "$2.tmp" "$2"' EXIT
+trap 'exit 143' TERM
+bash "$1"
+JOB
+)"
+
 REMOTE_SCRIPT="$(cat <<EOF
 cd $(q "$REMOTE_SOURCE") || exit 1
 if [ ! -f $(q "$SCRIPT_PATH") ]; then
   echo "script not found: $(q "$SCRIPT_PATH")"
   exit 1
 fi
-mkdir -p $(q "$(dirname "$LOG_PATH")") || exit 1
+mkdir -p $(q "$(dirname "$LOG_PATH")") $(q "$REMOTE_DIR/.rgpu/jobs") || exit 1
+rm -f -- $(q "$EXIT_PATH") $(q "$EXIT_PATH.tmp") || exit 1
 ${GPU:+export CUDA_VISIBLE_DEVICES=$(q "$GPU")}
 ${PYTHON_PATH:+export PYTHON=$(q "$PYTHON_PATH")}
 if command -v setsid >/dev/null 2>&1; then
-  setsid nohup bash $(q "$SCRIPT_PATH") > $(q "$LOG_PATH") 2>&1 < /dev/null &
+  setsid nohup bash -c $(q "$JOB_WRAPPER") rgpu-job $(q "$SCRIPT_PATH") $(q "$EXIT_PATH") > $(q "$LOG_PATH") 2>&1 < /dev/null &
   setsid_used=1
 else
-  nohup bash $(q "$SCRIPT_PATH") > $(q "$LOG_PATH") 2>&1 < /dev/null &
+  nohup bash -c $(q "$JOB_WRAPPER") rgpu-job $(q "$SCRIPT_PATH") $(q "$EXIT_PATH") > $(q "$LOG_PATH") 2>&1 < /dev/null &
   setsid_used=0
 fi
 pid=\$!
@@ -205,7 +215,11 @@ sleep 0.2
 pgid=\$(ps -o pgid= -p "\$pid" 2>/dev/null | tr -d ' ')
 printf 'PID=%s\\n' "\$pid"
 printf 'PGID=%s\\n' "\${pgid:-\$pid}"
-printf 'SETSID=%s\\n' "\$setsid_used"
+if [ "\$setsid_used" = 1 ] && [ "\$pgid" = "\$pid" ]; then
+  printf 'SETSID=1\\n'
+else
+  printf 'SETSID=0\\n'
+fi
 EOF
 )"
 
@@ -221,17 +235,14 @@ fi
 [[ "$PGID" =~ ^[0-9]+$ ]] || PGID="$PID"
 [[ "$SETSID" == "1" ]] || SETSID=0
 
-sleep 1
-if ! "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-  "kill -0 $(q "$PID") 2>/dev/null"; then
-  echo "ERROR: job is not running after 1s (pid $PID)" >&2
-  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-    "tail -n 40 $(q "$LOG_PATH") 2>/dev/null || true" >&2
-  exit 1
-fi
+# A valid job may finish before metadata is written. The remote launch command
+# already returned a PID, and the script existence check above caught setup
+# failures; do not turn a legitimate quick job (or an immediate job failure)
+# into a false launch failure. Use job_status.sh and the recorded log to inspect
+# its result after metadata is written.
 
 STARTED="$(date -Is)"
-META="$("$PY" - "$NAME" "$PID" "$LOG_REL" "$GPU" "$STARTED" "$SCRIPT" "$PGID" "$SETSID" <<'PY'
+META="$("$PY" - "$NAME" "$PID" "$LOG_REL" "$GPU" "$STARTED" "$SCRIPT" "$PGID" "$SETSID" "$EXIT_REL" "$PYTHON_PATH" <<'PY'
 import json
 import sys
 print(json.dumps({
@@ -243,6 +254,8 @@ print(json.dumps({
     "script": sys.argv[6],
     "pgid": int(sys.argv[7]),
     "process_group": sys.argv[8] == "1",
+    "exit_file": sys.argv[9],
+    "python": sys.argv[10] or None,
 }, ensure_ascii=False, separators=(",", ":")))
 PY
 )"

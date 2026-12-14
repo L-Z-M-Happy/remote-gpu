@@ -152,9 +152,14 @@ The remote launcher should `cd` to the project's `source/`, create only the
 selected log parent and required hidden control directory, and start the job
 with `setsid nohup` when available. Redirect stdin from `/dev/null`, capture
 stdout and stderr at the chosen log, and return promptly. Record `.rgpu/jobs/<job>.json`
-with the PID, PGID/process-group flag, script, log, start time, and GPU when
-selected. Confirm that the PID and PGID belong to the new process before
-reporting them.
+with the PID returned by the launcher, the observed PGID/process-group flag,
+script, log, start time, and GPU when selected. Quick jobs may exit before
+metadata is written; do not use a later liveness check as proof of launch
+failure. A successful launcher means the job was submitted, not that the job
+finished successfully. The helper records the actual exit code atomically in
+`.rgpu/jobs/<job>.exit`, and `job_status.sh` distinguishes finished and failed
+jobs from that record. It keeps a stable wrapper PID even if the runner uses
+`exec`, so stopping the job does not depend on the runner's final process name.
 
 The optional launcher expects a Bash runner; `--python` exports `PYTHON` for
 that runner and does not turn a Python source file into a shell script.

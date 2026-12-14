@@ -113,7 +113,7 @@ if [[ -z "${META_JSON//[[:space:]]/}" ]]; then
   exit 1
 fi
 
-IFS=$'\x1f' read -r PID LOG_REL GPU STARTED SCRIPT PGID PROCESS_GROUP < <(
+IFS=$'\x1f' read -r PID LOG_REL GPU STARTED SCRIPT PGID PROCESS_GROUP EXIT_REL < <(
   "$PY" -c '
 import json
 import sys
@@ -129,6 +129,7 @@ print(
     data.get("script", ""),
     data.get("pgid", ""),
     "1" if data.get("process_group") is True else "0",
+    data.get("exit_file", ""),
     sep="\x1f",
 )
 ' "$META_JSON" | tr -d '\r'
@@ -151,6 +152,26 @@ fi
 q() {
   printf '%q' "$1"
 }
+
+EXIT_CODE=""
+if [[ -n "$EXIT_REL" ]]; then
+  EXIT_PATH="$EXIT_REL"
+  [[ "$EXIT_REL" = /* ]] || EXIT_PATH="$REMOTE_DIR/$EXIT_REL"
+  EXIT_CODE="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    "cat $(q "$EXIT_PATH") 2>/dev/null" 2>/dev/null | tr -d '\r')" || true
+  if [[ "$EXIT_CODE" =~ ^[0-9]+$ ]] && (( EXIT_CODE <= 255 )); then
+    if [[ "$EXIT_CODE" == 0 ]]; then
+      echo "status: finished"
+    else
+      echo "status: failed"
+    fi
+    echo "exit_code: $EXIT_CODE"
+    # A completed job's PID may already have been reused by another process.
+    [[ "$STOP" -eq 1 ]] && exit 0
+  else
+    EXIT_CODE=""
+  fi
+fi
 
 kill_group() {
   local pgid="$1"

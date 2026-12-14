@@ -98,6 +98,11 @@ Set those values from the current project and user's choices; choose
 `$LOG_PATH` under `logs/`. `--python` is only needed for a Python workload.
 The helper records job metadata under `.rgpu/jobs/`.
 
+A successful launcher confirms submission. Completed jobs retain their actual
+exit code under `.rgpu/jobs/`; `job_status.sh` reports `finished` or `failed`
+from that record, including jobs that finish immediately. A stable wrapper
+keeps stop commands usable when the project runner uses `exec`.
+
 ## Datasets
 
 Prefer downloading directly to remote `data/` in a detached server job. When

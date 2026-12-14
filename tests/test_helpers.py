@@ -279,6 +279,48 @@ class HelperExecutionTest(unittest.TestCase):
         self.assertEqual(second.returncode, 1)
         self.assertIn("still running", second.stderr)
 
+    def test_quick_job_keeps_metadata_after_process_exits(self) -> None:
+        self.env["RGPU_FAKE_EXIT_ON_LAUNCH"] = "1"
+        result = self.run_script(
+            "launch_job.sh",
+            "--project",
+            str(self.project),
+            "--host",
+            "fake",
+            "--root",
+            self.remote.as_posix(),
+            "--name",
+            "quick",
+            "--script",
+            "run.sh",
+            "--log",
+            "logs/quick.log",
+            "--gpu",
+            "none",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("pid: 40001", result.stdout)
+        quick_meta = self.remote_project / ".rgpu" / "jobs" / "quick.json"
+        self.assertTrue(quick_meta.is_file())
+        self.assertFalse(any("not running after 1s" in line for line in result.stderr.splitlines()))
+        status = self.run_script("job_status.sh", *self.args("--logs-only"))
+        # The quick job uses its own name; no unrelated metadata is created.
+        self.assertEqual(status.returncode, 1)
+        status = self.run_script("job_status.sh", *self.args(), "--name", "quick", "--logs-only")
+        self.assertEqual(status.returncode, 0, status.stderr + status.stdout)
+        self.assertIn("status: finished", status.stdout)
+        self.assertIn("exit_code: 0", status.stdout)
+
+    def test_quick_failure_is_not_confused_with_launch_failure(self) -> None:
+        self.env["RGPU_FAKE_EXIT_ON_LAUNCH"] = "1"
+        self.env["RGPU_FAKE_EXIT_CODE"] = "7"
+        result = self.run_script("launch_job.sh", *self.args(), "--script", "run.sh", "--log", "logs/exp1.log", "--gpu", "none")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        status = self.run_script("job_status.sh", *self.args("--logs-only"))
+        self.assertEqual(status.returncode, 0, status.stderr + status.stdout)
+        self.assertIn("status: failed", status.stdout)
+        self.assertIn("exit_code: 7", status.stdout)
+
     def test_launch_exports_python(self) -> None:
         result = self.run_script(
             "launch_job.sh",

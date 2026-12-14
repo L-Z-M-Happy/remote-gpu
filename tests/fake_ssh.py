@@ -160,23 +160,28 @@ def handle_launch(state: dict, stdin: bytes) -> tuple[bytes, int]:
     if check and not local_path(check.group(1)).is_file():
         return f"script not found: {check.group(1)}\n".encode(), 1
 
-    match = re.search(r"(?:setsid )?nohup bash (\S+) > (\S+)", script)
+    match = re.search(r"rgpu-job (\S+) (\S+) > (\S+)", script)
     if not match:
         return b"fake ssh: cannot parse launch script\n", 1
 
-    script_path, log_path = match.group(1), match.group(2)
+    script_path, exit_path, log_path = match.group(1), match.group(2), match.group(3)
     log = local_path(log_path)
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text("START\n", encoding="utf-8")
 
     pid = int(state.get("next_pid", 40001))
     state["next_pid"] = pid + 1
+    alive_after_launch = os.environ.get("RGPU_FAKE_EXIT_ON_LAUNCH") != "1"
     state["procs"][str(pid)] = {
         "args": f"bash {script_path}",
         "pgid": pid,
-        "alive": True,
+        "alive": alive_after_launch,
     }
-    state["groups"][str(pid)] = True
+    state["groups"][str(pid)] = alive_after_launch
+    if not alive_after_launch:
+        exit_file = local_path(exit_path)
+        exit_file.parent.mkdir(parents=True, exist_ok=True)
+        exit_file.write_text(os.environ.get("RGPU_FAKE_EXIT_CODE", "0") + "\n", encoding="utf-8")
     return f"PID={pid}\nPGID={pid}\nSETSID=1\n".encode(), 0
 
 

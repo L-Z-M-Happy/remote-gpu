@@ -31,6 +31,7 @@ Use this skill when the user wants local project code run on a Linux server thro
 - Before stopping work, read its metadata and verify the PID/process group still belongs to that job. Never stop another user's or an unidentified process.
 - Never put passwords, tokens, or private keys in commands, project files, or logs. Ask before deleting remote data or overwriting an existing non-empty project directory.
 - Report actions truthfully: a proposed script is not a started job. Give a PID only after the launcher actually returns one, and claim download, upload, or verification only when observed evidence supports it.
+- Submission is distinct from completion. Keep the actual exit code for quick jobs; an absent process is not by itself a launch failure. Publish downloaded data only after the remote copy passes verification.
 - If a later step depends on a background transfer, state that it is waiting for the transfer and what completion signal the user can provide; do not monitor it continuously.
 
 ## References
