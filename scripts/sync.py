@@ -4,7 +4,7 @@
 This is the only script in the skill. It deliberately does one thing:
 
 - create the remote project directories and marker;
-- upload non-excluded files with tar over SSH;
+- use rsync over SSH on Linux clients and a tar stream on Windows clients;
 - delete files under source/ that no longer exist locally;
 - never touch project-level data/, logs/ or other directories outside source/.
 
@@ -17,14 +17,17 @@ No daemon, no scheduler, no host registry, no third-party packages.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fnmatch
 import json
 import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -53,6 +56,9 @@ DEFAULT_EXCLUDES = [
 
 class SyncError(RuntimeError):
     pass
+
+
+SSH_CONTROL_PATH: str | None = None
 
 
 def quote(value: str) -> str:
@@ -111,10 +117,73 @@ def ssh_command() -> list[str]:
     return ["ssh"]
 
 
+def ssh_argv() -> list[str]:
+    argv = ssh_command()
+    if SSH_CONTROL_PATH and not os.environ.get("RGPU_SSH_ARGV"):
+        argv = [*argv, "-S", SSH_CONTROL_PATH]
+    return argv
+
+
+@contextmanager
+def ssh_session(host: str):
+    """Reuse one local Linux OpenSSH connection for this sync operation."""
+    global SSH_CONTROL_PATH
+    if os.name == "nt" or os.environ.get("RGPU_SSH_ARGV"):
+        yield
+        return
+
+    with tempfile.TemporaryDirectory(prefix="rgpu-") as control_dir:
+        socket_path = os.path.join(control_dir, "c")
+        # Unix-domain socket paths have a small platform limit. Fall back to
+        # ordinary SSH instead of failing when TMPDIR itself is unusually long.
+        if len(os.fsencode(socket_path)) >= 100:
+            yield
+            return
+        proc = subprocess.run(
+            [
+                *ssh_command(),
+                "-M",
+                "-N",
+                "-f",
+                "-S",
+                socket_path,
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                host,
+            ],
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise SyncError(
+                "cannot open SSH control connection: "
+                + (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+            )
+        SSH_CONTROL_PATH = socket_path
+        try:
+            yield
+        finally:
+            SSH_CONTROL_PATH = None
+            try:
+                subprocess.run(
+                    [*ssh_command(), "-S", socket_path, "-O", "exit", host],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def linux_rsync_client() -> bool:
+    """Use rsync for a native Linux client; keep the fake-SSH test hook portable."""
+    return sys.platform.startswith("linux") and not os.environ.get("RGPU_SSH_ARGV")
+
+
 def ssh(host: str, command: str, input_bytes: bytes | None = None, timeout: int = 3600):
     return subprocess.run(
         [
-            *ssh_command(),
+            *ssh_argv(),
             "-o",
             "BatchMode=yes",
             "-o",
@@ -133,9 +202,13 @@ def ssh(host: str, command: str, input_bytes: bytes | None = None, timeout: int 
 def remote_text(host: str, command: str, timeout: int = 60) -> str:
     proc = ssh(host, command, timeout=timeout)
     if proc.returncode != 0:
-        raise SyncError(
-            (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
-        )
+        detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        if not detail:
+            detail = (
+                f"SSH command failed with exit code {proc.returncode} "
+                "(no error output)"
+            )
+        raise SyncError(detail)
     return proc.stdout.decode("utf-8", "replace")
 
 
@@ -357,13 +430,20 @@ def push_tar(
 ) -> None:
     if not files:
         return
-    tar = "tar"
+    # Use a native tar executable where available for the portable fallback.
+    # Windows uses Python's standard-library writer instead of relying on the
+    # bundled tar implementation's list-file behavior.
+    native_tar = shutil.which("tar") if os.name != "nt" else None
+    if native_tar is None:
+        _push_tar_stdlib(host, project, remote_dir, files, timeout)
+        return
+
     fd, list_name = tempfile.mkstemp(prefix="rgpu-files-", suffix=".txt")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("\n".join(files) + "\n")
         local = subprocess.Popen(
-            [tar, "-czf", "-", "-C", str(project), "-T", list_name],
+            [native_tar, "-czf", "-", "-C", str(project), "-T", list_name],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -372,7 +452,7 @@ def push_tar(
             f"--no-same-permissions -C {quote(posixpath.join(remote_dir, 'source'))}"
         )
         remote = subprocess.Popen(
-            [*ssh_command(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_cmd],
+            [*ssh_argv(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_cmd],
             stdin=local.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -419,6 +499,145 @@ def push_tar(
             os.unlink(list_name)
         except OSError:
             pass
+
+
+def push_rsync(
+    host: str,
+    project: Path,
+    remote_dir: str,
+    files: list[str],
+    timeout: int,
+    dry_run: bool = False,
+) -> str:
+    """Incrementally transfer the selected regular files from a Linux client."""
+    if not files:
+        return ""
+    rsync = shutil.which("rsync")
+    if not rsync:
+        raise SyncError("Linux client sync requires local rsync on PATH")
+
+    file_list = b"\0".join(rel.encode("utf-8") for rel in files) + b"\0"
+    remote_source = posixpath.join(remote_dir, "source") + "/"
+    rsh = shlex.join(
+        [
+            *ssh_argv(),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "LogLevel=ERROR",
+        ]
+    )
+    command = [
+        rsync,
+        "--archive",
+        "--no-links",
+        "--no-owner",
+        "--no-group",
+        "--no-perms",
+        "--recursive",
+        "--from0",
+        "--files-from=-",
+        "--protect-args",
+        "--rsh",
+        rsh,
+    ]
+    if dry_run:
+        command.extend(["--dry-run", "--itemize-changes"])
+    command.extend([str(project) + "/", f"{host}:{remote_source}"])
+    try:
+        proc = subprocess.run(
+            command,
+            input=file_list,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise SyncError(f"rsync timed out after {timeout}s")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        raise SyncError(f"rsync over SSH failed: {detail}")
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def _push_tar_stdlib(
+    host: str,
+    project: Path,
+    remote_dir: str,
+    files: list[str],
+    timeout: int,
+) -> None:
+    """Stream a portable gzip tar archive without a local tar executable."""
+    remote_cmd = (
+        f"umask 022 && tar -xzf - --no-same-owner "
+        f"--no-same-permissions -C {quote(posixpath.join(remote_dir, 'source'))}"
+    )
+    remote = subprocess.Popen(
+        [
+            *ssh_argv(),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            host,
+            remote_cmd,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    assert remote.stdin is not None
+    assert remote.stdout is not None
+
+    output = bytearray()
+    archive_errors: list[Exception] = []
+
+    def drain() -> None:
+        try:
+            for chunk in iter(lambda: remote.stdout.read(65536), b""):
+                output.extend(chunk)
+                if len(output) > 4000:
+                    del output[:-4000]
+        except OSError:
+            pass
+
+    def write_archive() -> None:
+        try:
+            with tarfile.open(fileobj=remote.stdin, mode="w|gz") as archive:
+                for rel in files:
+                    path = project.joinpath(*rel.split("/"))
+                    if path.is_symlink() or not path.is_file():
+                        raise SyncError(f"source changed during sync: {rel}")
+                    archive.add(path, arcname=rel, recursive=False)
+        except Exception as exc:
+            archive_errors.append(exc)
+        finally:
+            try:
+                remote.stdin.close()
+            except OSError:
+                pass
+
+    reader = threading.Thread(target=drain, daemon=True)
+    writer = threading.Thread(target=write_archive, daemon=True)
+    reader.start()
+    writer.start()
+    try:
+        remote.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        remote.kill()
+        remote.wait()
+        writer.join(timeout=5)
+        reader.join(timeout=5)
+        raise SyncError(f"sync timed out after {timeout}s")
+    writer.join(timeout=5)
+    reader.join(timeout=5)
+    if remote.returncode != 0:
+        raise SyncError(
+            "remote extraction failed: " + output.decode("utf-8", "replace").strip()
+        )
+    if archive_errors:
+        raise SyncError(f"local tar stream failed: {archive_errors[0]}")
 
 
 def remote_files(host: str, remote_dir: str, patterns: list[str]) -> list[str]:
@@ -495,6 +714,199 @@ def delete_remote(
         )
 
 
+def ensure_remote_transport(host: str, tool: str, install: bool = True) -> bool:
+    """Install the selected lightweight transfer utility when it is missing."""
+    if os.environ.get("RGPU_SSH_ARGV"):
+        # The fake-SSH hook models remote behavior itself and has no package
+        # manager; leave dependency bootstrap to real OpenSSH sessions.
+        return True
+    if tool not in {"rsync", "tar"}:
+        raise SyncError(f"unsupported remote transport tool: {tool}")
+    if tool == "tar":
+        probe_command = (
+            "command -v tar >/dev/null 2>&1 && "
+            "tar --version 2>/dev/null | grep -q 'GNU tar'"
+        )
+        package = "tar"
+        label = "GNU tar"
+    else:
+        probe_command = "command -v rsync >/dev/null 2>&1"
+        package = "rsync"
+        label = "rsync"
+
+    probe = ssh(host, f"if {probe_command}; then printf ready; else printf missing; fi", timeout=30)
+    if probe.returncode != 0:
+        raise SyncError(
+            f"cannot check remote {label}: "
+            + (probe.stderr or probe.stdout).decode("utf-8", "replace").strip()
+        )
+    if b"ready" in probe.stdout:
+        return True
+
+    if not install:
+        print(
+            f"dry-run: remote {label} is missing; an actual sync will install "
+            f"the {package} package"
+        )
+        return False
+
+    print(f"remote: {label} is missing; installing package {package}")
+    install_script = f"""set -eu
+if [ "$(id -u)" -eq 0 ]; then
+  as_root() {{ "$@"; }}
+elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  as_root() {{ sudo -n "$@"; }}
+else
+  echo "automatic installation needs root or passwordless sudo" >&2
+  exit 77
+fi
+if command -v apt-get >/dev/null 2>&1; then
+  if ! as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y {package}; then
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get update
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y {package}
+  fi
+elif command -v dnf >/dev/null 2>&1; then
+  as_root dnf install -y {package}
+elif command -v yum >/dev/null 2>&1; then
+  as_root yum install -y {package}
+elif command -v zypper >/dev/null 2>&1; then
+  as_root zypper --non-interactive install -y {package}
+elif command -v apk >/dev/null 2>&1; then
+  as_root apk add --no-cache {package}
+elif command -v pacman >/dev/null 2>&1; then
+  as_root pacman -S --noconfirm --needed {package}
+else
+  echo "no supported package manager found for {package}" >&2
+  exit 78
+fi
+if ! {probe_command}; then
+  echo "package installation finished but {label} is still unavailable" >&2
+  exit 1
+fi
+printf '__RGPU_TOOL_INSTALLED__'
+"""
+    installed = ssh(host, install_script, timeout=1200)
+    if installed.returncode != 0 or b"__RGPU_TOOL_INSTALLED__" not in installed.stdout:
+        detail = (installed.stderr or installed.stdout).decode("utf-8", "replace").strip()
+        raise SyncError(f"cannot install remote {label}: {detail}")
+    return True
+
+
+def sync_files(
+    host: str,
+    remote_dir: str,
+    project: Path,
+    patterns: list[str],
+    files: list[str],
+    adopt: bool,
+    dry_run: bool,
+    no_delete: bool,
+    timeout: int,
+    use_rsync: bool,
+) -> int:
+    if use_rsync:
+        local_rsync = shutil.which("rsync")
+        if not local_rsync:
+            raise SyncError("Linux client sync requires local rsync on PATH")
+    remote_transport_ready = ensure_remote_transport(
+        host, "rsync" if use_rsync else "tar", install=not dry_run
+    )
+
+    ensure_remote(host, remote_dir, project, adopt, dry_run=dry_run)
+    remote = remote_files(host, remote_dir, patterns)
+    local_set = set(files)
+    stale = sorted(set(remote) - local_set)
+    conflicts = conflict_roots(stale, files)
+    remaining = [
+        path
+        for path in stale
+        if not any(path == root or path.startswith(root + "/") for root in conflicts)
+    ]
+
+    print(f"host: {host}")
+    print(f"remote: {remote_dir}")
+    print(f"source files: {len(files)}")
+    print(f"delete: {len(stale)} files" + (" (disabled)" if no_delete else ""))
+    transport = "rsync over SSH (incremental)" if use_rsync else "tar over SSH (full snapshot)"
+    print(f"transport: {transport}")
+    if conflicts:
+        print(f"replace: {len(conflicts)} paths")
+    if dry_run:
+        if use_rsync:
+            remote_source = posixpath.join(remote_dir, "source")
+            exists = ssh(host, f"test -d {quote(remote_source)}", timeout=30)
+            if remote_transport_ready and exists.returncode == 0:
+                changes = push_rsync(
+                    host, project, remote_dir, files, timeout, dry_run=True
+                )
+                lines = [
+                    line
+                    for line in changes.splitlines()
+                    if line and line != "sending incremental file list"
+                ]
+                print("dry-run: rsync changes:")
+                if lines:
+                    for line in lines[:20]:
+                        print(f"  {line}")
+                    if len(lines) > 20:
+                        print(f"  ... {len(lines) - 20} more")
+                else:
+                    print("  no file content changes")
+            elif not remote_transport_ready or exists.returncode == 1:
+                if exists.returncode not in (0, 1):
+                    raise SyncError(
+                        "cannot inspect remote source directory: "
+                        + (exists.stderr or exists.stdout).decode("utf-8", "replace").strip()
+                    )
+                reason = (
+                    "remote rsync will be installed before transfer"
+                    if not remote_transport_ready
+                    else "remote source/ will be created"
+                )
+                print(f"dry-run: {reason}; files to send or compare:")
+                for rel in files[:20]:
+                    print(f"  + {rel}")
+                if len(files) > 20:
+                    print(f"  ... {len(files) - 20} more")
+            else:
+                raise SyncError(
+                    "cannot inspect remote source directory: "
+                    + (exists.stderr or exists.stdout).decode("utf-8", "replace").strip()
+                )
+        else:
+            print("dry-run: upload is a full snapshot, not a diff")
+            for rel in files[:20]:
+                print(f"  + {rel}")
+            if len(files) > 20:
+                print(f"  ... {len(files) - 20} more")
+        for rel in conflicts[:20]:
+            print(f"  ! {rel}")
+        if len(conflicts) > 20:
+            print(f"  ... {len(conflicts) - 20} more")
+        for rel in remaining[:20]:
+            print(f"  - {rel}")
+        if len(remaining) > 20:
+            print(f"  ... {len(remaining) - 20} more")
+        print("dry-run: no changes made")
+        return 0
+
+    if conflicts and no_delete:
+        print(
+            "warning: type changes need deletion; --no-delete may fail",
+            file=sys.stderr,
+        )
+    if conflicts and not no_delete:
+        delete_remote(host, remote_dir, conflicts, recursive=True)
+    if use_rsync:
+        push_rsync(host, project, remote_dir, files, timeout)
+    else:
+        push_tar(host, project, remote_dir, files, timeout)
+    if not no_delete:
+        delete_remote(host, remote_dir, remaining)
+    print("sync: ok")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sync.py",
@@ -542,53 +954,23 @@ def main(argv: list[str] | None = None) -> int:
     remote_dir = posixpath.join(remote_root, project.name)
     patterns = load_patterns(project, args.exclude)
     files = collect_files(project, patterns)
+    use_rsync = linux_rsync_client()
+    if use_rsync and not shutil.which("rsync"):
+        raise SyncError("Linux client sync requires local rsync on PATH")
 
-    ensure_remote(host, remote_dir, project, args.adopt, dry_run=args.dry_run)
-    remote = remote_files(host, remote_dir, patterns)
-    local_set = set(files)
-    stale = sorted(set(remote) - local_set)
-    conflicts = conflict_roots(stale, files)
-    remaining = [
-        path
-        for path in stale
-        if not any(path == root or path.startswith(root + "/") for root in conflicts)
-    ]
-
-    print(f"host: {host}")
-    print(f"remote: {remote_dir}")
-    print(f"upload: {len(files)} files")
-    print(f"delete: {len(stale)} files" + (" (disabled)" if args.no_delete else ""))
-    if conflicts:
-        print(f"replace: {len(conflicts)} paths")
-    if args.dry_run:
-        print("dry-run: upload is a full snapshot, not a diff")
-        for rel in files[:20]:
-            print(f"  + {rel}")
-        if len(files) > 20:
-            print(f"  ... {len(files) - 20} more")
-        for rel in conflicts[:20]:
-            print(f"  ! {rel}")
-        if len(conflicts) > 20:
-            print(f"  ... {len(conflicts) - 20} more")
-        for rel in remaining[:20]:
-            print(f"  - {rel}")
-        if len(remaining) > 20:
-            print(f"  ... {len(remaining) - 20} more")
-        print("dry-run: no changes made")
-        return 0
-
-    if conflicts and args.no_delete:
-        print(
-            "warning: type changes need deletion; --no-delete may fail",
-            file=sys.stderr,
+    with ssh_session(host):
+        return sync_files(
+            host,
+            remote_dir,
+            project,
+            patterns,
+            files,
+            args.adopt,
+            args.dry_run,
+            args.no_delete,
+            args.timeout,
+            use_rsync,
         )
-    if conflicts and not args.no_delete:
-        delete_remote(host, remote_dir, conflicts, recursive=True)
-    push_tar(host, project, remote_dir, files, args.timeout)
-    if not args.no_delete:
-        delete_remote(host, remote_dir, remaining)
-    print("sync: ok")
-    return 0
 
 
 if __name__ == "__main__":

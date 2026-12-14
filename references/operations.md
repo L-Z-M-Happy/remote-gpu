@@ -63,7 +63,26 @@ root.
 ## 2. Sync the project
 
 The required `scripts/sync.py` copies regular files from the local project root
-to remote `source/` using tar over SSH. It excludes local `.rgpu/`, root
+to remote `source/`. It selects transport by client OS:
+
+- Linux client: use local and remote `rsync` over SSH. Rsync sends changed
+  files incrementally; the helper keeps marker checks, inventory, conflict
+  handling, and deletion policy around that transfer. A temporary OpenSSH
+  control connection reuses authentication across these steps and is closed
+  when sync ends. Local `rsync` is required. If remote `rsync` is missing, the
+  helper installs only that package using the remote Linux package manager
+  when root or non-interactive sudo is available, then verifies it.
+- Windows client: use Python's standard-library writer to stream gzip tar over
+  Windows OpenSSH; remote GNU `tar` extracts it. If GNU tar is missing, the
+  helper installs its package using the remote package manager when authorized.
+  This path does not need Git Bash, WSL, or remote `rsync`.
+
+The dependency bootstrap does not upgrade the system or install Python
+environments, GPU drivers, or unrelated tools. If remote root/sudo access is
+unavailable, stop and ask for the required access rather than attempting a
+manual build or silently switching transport.
+
+The helper excludes local `.rgpu/`, root
 `data/`, root `logs/`, common caches, and likely credentials. It does not
 exclude project-specific `runs/`, `outputs/`, model files, or other names by
 default. Add only project-confirmed exclusions to `.rgpuignore`.
@@ -73,6 +92,13 @@ Preview and review the paths before applying a sync:
 ```bash
 python "$SKILL_DIR/scripts/sync.py" --project "$PROJECT_ROOT" \
   --host "$SSH_ALIAS" --remote-root "$REMOTE_ROOT" --dry-run
+```
+
+From Windows PowerShell, invoke the same Python entry point with native paths:
+
+```powershell
+python "$SkillDir\scripts\sync.py" --project "$ProjectRoot" `
+  --host "$SshAlias" --remote-root "$RemoteRoot" --dry-run
 ```
 
 Apply after any removals are authorized. Reuse prior approval for this project
@@ -89,12 +115,13 @@ The script creates `source/`, `data/`, `logs/`, `.rgpu/jobs/`, and the hidden
 never syncs or prunes remote `data/` or `logs/`. An unmarked non-empty target
 requires `--adopt` only after confirming ownership.
 
-The helper sends a full regular-file snapshot rather than an incremental
-transfer. Symlinks and empty directories are skipped; excluded remote paths are
-protected from deletion. The remaining files under `source/` mirror the local
-project's relative structure. The preview prints at most 20 sample paths per
-category; if removals need approval, inspect the full remote/local difference
-before applying a larger deletion list.
+Linux rsync compares and transfers only changed files; the Windows tar path
+sends the full regular-file snapshot. Neither path transfers symlinks or empty
+directories. Excluded remote paths are protected from deletion. The remaining
+files under `source/` mirror the local project's relative structure. The
+preview prints at most 20 sample paths per category; if removals need approval,
+inspect the full remote/local difference before applying a larger deletion
+list.
 
 Put datasets in `data/`, logs in `logs/`, and
 generated artifacts in a project-chosen location outside `source/` or exclude
@@ -135,7 +162,10 @@ runtime, expected output location, and a log path selected for this job. Do not
 assume a training filename or artifact layout. Generate a small project-side
 runner when activation or quoting makes an inline command fragile.
 
-For the optional launcher, provide all project-specific paths explicitly:
+For the optional launcher, provide all project-specific paths explicitly. It
+is a Bash client helper: Linux can run it directly; Windows users need Git Bash
+(or a deliberately configured WSL environment). The commands it sends run on
+the remote Linux host:
 
 ```bash
 bash "$SKILL_DIR/examples/launch_job.sh" \
@@ -163,6 +193,12 @@ jobs from that record. It keeps a stable wrapper PID even if the runner uses
 
 The optional launcher expects a Bash runner; `--python` exports `PYTHON` for
 that runner and does not turn a Python source file into a shell script.
+On Linux clients, `launch_job.sh` and `job_status.sh` open one temporary SSH
+control connection for their multiple remote commands. `pick_gpu.sh` reuses it
+when called by the launcher; when run alone it makes only one SSH call and
+does not start a master connection. The status helper groups exit-code, process,
+GPU, and log-tail queries into one remote command; its metadata read remains a
+separate command. Windows Git Bash keeps normal SSH behavior.
 `examples/run_exp.sh` is a Python-only invocation pattern. It requires an
 explicit `PYTHON` and command; it does not select an environment or assume a
 particular project entry point.
@@ -172,6 +208,21 @@ particular project entry point.
 Read `.rgpu/jobs/<job>.json` and use its recorded log path; never reconstruct a
 log path from the job name. `examples/job_status.sh` can show process, GPU, and
 log-tail information. Do not parse JSON with `grep`.
+
+The client-side transfer route depends on the local OS; the remote workload and
+inspection commands still run on Linux:
+
+| Operation | Linux client | Windows client |
+|---|---|---|
+| Code sync | `rsync` over SSH, sending changed files | Python standard-library tar stream over Windows OpenSSH |
+| Dataset fallback upload | `rsync -avP` over SSH; keep partial files for retry | available `rsync`, otherwise Windows OpenSSH `scp` in the PowerShell worker |
+| Pull requested results | `rsync -avP` over SSH; omit `--delete` | Windows OpenSSH `scp` from PowerShell |
+| Remote command | OpenSSH; share a temporary control connection across multi-command operations | Windows OpenSSH; Bash helpers require Git Bash or configured WSL |
+
+When Linux transfer needs remote `rsync` and it is absent, install and verify
+that package before transferring. Dataset downloads should run on the remote
+host whenever the source is reachable, regardless of client OS. Never use
+`--delete` when uploading datasets or pulling results.
 
 Before stopping a job, verify the PID still matches its recorded script and
 check its PGID. Send `TERM` to that process group, allow a short grace period,

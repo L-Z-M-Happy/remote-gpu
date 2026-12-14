@@ -185,6 +185,46 @@ def handle_launch(state: dict, stdin: bytes) -> tuple[bytes, int]:
     return f"PID={pid}\nPGID={pid}\nSETSID=1\n".encode(), 0
 
 
+def handle_status(state: dict, command: str) -> tuple[bytes, int]:
+    try:
+        parts = shlex.split(command)
+        if len(parts) != 8 or parts[:3] != ["bash", "-s", "--"]:
+            return b"fake ssh: bad status query\n", 1
+        exit_file, log_file, tail_count, pid, logs_only = parts[3:]
+        output = bytearray()
+
+        if exit_file:
+            path = local_path(exit_file)
+            if path.is_file():
+                code = path.read_text(encoding="utf-8").strip()
+                if code.isdecimal():
+                    output.extend(f"__RGPU_EXIT__={code}\n".encode())
+
+        if logs_only != "1":
+            output.extend(b"--- process ---\n")
+            if alive(state, pid):
+                entry = proc(state, pid)
+                assert entry is not None
+                output.extend(f"{pid} 00:00 {entry['args']}\n".encode())
+            else:
+                output.extend(b"not-running\n")
+            output.extend(b"--- GPU ---\n0, 10000, 0\n1, 20000, 0\n")
+
+        output.extend(b"--- log tail ---\n")
+        log_path = local_path(log_file)
+        if log_path.is_file():
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            count = int(tail_count)
+            selected = lines[-count:] if count else []
+            if selected:
+                output.extend(("\n".join(selected) + "\n").encode())
+        else:
+            output.extend(b"log missing\n")
+        return bytes(output), 0
+    except (OSError, ValueError, IndexError):
+        return b"fake ssh: bad status query\n", 1
+
+
 def handle(state: dict, command: str, stdin: bytes) -> tuple[bytes, int]:
     command = command.strip()
 
@@ -287,6 +327,9 @@ def handle(state: dict, command: str, stdin: bytes) -> tuple[bytes, int]:
 
     if command.startswith("tail "):
         return handle_tail(command)
+
+    if command.startswith("bash -s -- "):
+        return handle_status(state, command)
 
     if command == "bash -s":
         return handle_launch(state, stdin)

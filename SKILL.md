@@ -1,7 +1,7 @@
 ---
 name: remote-gpu
 description: "Run or manage compute jobs on a user's remote Linux server over SSH, especially GPU experiments. Use whenever the user asks to sync a local project, launch or inspect remote work, choose a remote Python environment, or download and transfer datasets for a remote run."
-compatibility: "Local Python 3.10+ and OpenSSH; remote Linux with tar, plus Bash for the optional shell helpers."
+compatibility: "Local Windows or Linux with Python 3.10+ and OpenSSH; Linux clients need local rsync. The skill installs the selected missing remote transfer tool using the Linux package manager when root/sudo is available. Optional shell helpers need Bash."
 ---
 
 # Remote compute on a Linux server
@@ -15,6 +15,7 @@ Use this skill when the user wants local project code run on a Linux server thro
 - The remote project name is the local project-root folder name. Do not ask for a separate project name.
 - Reserve `source/` for the code mirror, `data/` for datasets, and `logs/` for logs. `.rgpu/` and `.rgpu-remote.json` are hidden sync/job control state. Let the project decide every other directory and file name; do not assume `runs/`, `outputs/`, `metrics.json`, checkpoints, or a deep-learning framework.
 - `examples/` are reference patterns. Inspect the project and generate or adapt the actual commands and scripts; do not copy an example as a project template without checking fit.
+- Adapt each local transfer to the client OS while keeping workload commands on the remote Linux host. On Linux, use `rsync` over SSH for code and large-file transfers; reuse a temporary OpenSSH control connection for multi-command operations. On Windows, use the Python standard-library tar stream for code sync and Windows OpenSSH tools for file transfers; run optional Bash helpers through Git Bash or configured WSL. Prefer a direct remote dataset download on either client. Before an operation, install only a missing lightweight remote command that the selected path needs, then verify it. Use existing root/sudo access; if access is unavailable, request it. Do not upgrade the system or install unrelated runtimes, drivers, or toolchains. Keep language runtimes, Conda environments, and GPU drivers under their separate selection/approval rules. Do not run Linux `rsync` or Bash commands in native PowerShell.
 
 ## Workflow
 
@@ -27,7 +28,7 @@ Use this skill when the user wants local project code run on a Linux server thro
 
 ## Safety and completion
 
-- Sync regular files with their relative paths intact; the helper sends a full snapshot, skips symlinks and empty directories, and preserves excluded remote paths. Other remote-only files under `source/` are removed. Keep datasets in `data/`, logs in `logs/`, and generated artifacts outside the mirror or excluded with `.rgpuignore`.
+- Sync regular files with their relative paths intact; Linux uses incremental rsync and Windows sends a tar snapshot. Both skip symlinks and empty directories and preserve excluded remote paths. Other remote-only files under `source/` are removed. Keep datasets in `data/`, logs in `logs/`, and generated artifacts outside the mirror or excluded with `.rgpuignore`.
 - Before stopping work, read its metadata and verify the PID/process group still belongs to that job. Never stop another user's or an unidentified process.
 - Never put passwords, tokens, or private keys in commands, project files, or logs. Ask before deleting remote data or overwriting an existing non-empty project directory.
 - Report actions truthfully: a proposed script is not a started job. Give a PID only after the launcher actually returns one, and claim download, upload, or verification only when observed evidence supports it.

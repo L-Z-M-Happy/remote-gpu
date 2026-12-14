@@ -11,6 +11,8 @@ set -uo pipefail
 
 # Test hooks; defaults keep normal ssh/python behavior.
 SSH="${RGPU_SSH:-ssh}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/ssh_session.sh"
 
 HOST=""
 ROOT=""
@@ -102,11 +104,14 @@ if [[ -z "$HOST" || -z "$ROOT" ]]; then
 fi
 check_host "$HOST"
 
+rgpu_ssh_session_start "$HOST" || exit 1
+trap 'rgpu_ssh_session_stop' EXIT
+
 REMOTE_DIR="$ROOT/$PROJECT_NAME"
 REMOTE_SOURCE="$REMOTE_DIR/source"
 REMOTE_META="$REMOTE_DIR/.rgpu/jobs/$NAME.json"
 
-META_JSON="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+META_JSON="$(rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
   "cat $(printf '%q' "$REMOTE_META")" 2>/dev/null)" || true
 if [[ -z "${META_JSON//[[:space:]]/}" ]]; then
   echo "ERROR: no metadata at $HOST:$REMOTE_META" >&2
@@ -153,11 +158,15 @@ q() {
   printf '%q' "$1"
 }
 
-EXIT_CODE=""
+EXIT_PATH=""
 if [[ -n "$EXIT_REL" ]]; then
   EXIT_PATH="$EXIT_REL"
   [[ "$EXIT_REL" = /* ]] || EXIT_PATH="$REMOTE_DIR/$EXIT_REL"
-  EXIT_CODE="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+fi
+
+EXIT_CODE=""
+if [[ "$STOP" -eq 1 && -n "$EXIT_PATH" ]]; then
+  EXIT_CODE="$(rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "cat $(q "$EXIT_PATH") 2>/dev/null" 2>/dev/null | tr -d '\r')" || true
   if [[ "$EXIT_CODE" =~ ^[0-9]+$ ]] && (( EXIT_CODE <= 255 )); then
     if [[ "$EXIT_CODE" == 0 ]]; then
@@ -175,16 +184,16 @@ fi
 
 kill_group() {
   local pgid="$1"
-  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "kill -TERM -$pgid 2>/dev/null || true"
   sleep "$GRACE"
-  if "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  if rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "kill -0 -$pgid 2>/dev/null"; then
-    "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -KILL -$pgid 2>/dev/null || true"
     sleep 1
   fi
-  ! "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  ! rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "kill -0 -$pgid 2>/dev/null"
 }
 
@@ -200,14 +209,14 @@ if [[ "$STOP" -eq 1 ]]; then
     fi
   fi
 
-  ARGS="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  ARGS="$(rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     "ps -p $(q "$PID") -o args= 2>/dev/null || true")" || {
     echo "ERROR: cannot inspect pid $PID on $HOST" >&2
     exit 1
   }
   if [[ -z "${ARGS//[[:space:]]/}" ]]; then
     if [[ "$PROCESS_GROUP" == "1" ]] && \
-      "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
         "kill -0 -$PGID 2>/dev/null"; then
       if [[ "$FORCE" -ne 1 ]]; then
         echo "WARNING: leader $PID is gone but process group $PGID is alive" >&2
@@ -245,7 +254,7 @@ if [[ "$STOP" -eq 1 ]]; then
   fi
 
   if [[ "$PROCESS_GROUP" == "1" ]]; then
-    ACTUAL_PGID="$("$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    ACTUAL_PGID="$(rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "ps -o pgid= -p $(q "$PID") 2>/dev/null | tr -d ' '")" || true
     if [[ -z "$ACTUAL_PGID" ]]; then
       echo "not running: $NAME (pid $PID)"
@@ -268,16 +277,16 @@ if [[ "$STOP" -eq 1 ]]; then
       exit 1
     fi
   else
-    "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "pkill -TERM -P $(q "$PID") 2>/dev/null || true; kill -TERM $(q "$PID") 2>/dev/null || true"
     sleep "$GRACE"
-    if "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    if rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 $(q "$PID") 2>/dev/null"; then
-      "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+      rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
         "kill -KILL $(q "$PID") 2>/dev/null || true"
       sleep 1
     fi
-    if "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+    if rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
       "kill -0 $(q "$PID") 2>/dev/null"; then
       echo "WARNING: pid $PID still exists; check children/GPU" >&2
       exit 1
@@ -285,6 +294,50 @@ if [[ "$STOP" -eq 1 ]]; then
   fi
   echo "stopped"
   exit 0
+fi
+
+STATUS_SCRIPT="$(cat <<'STATUS'
+exit_file=$1
+log_file=$2
+tail_count=$3
+pid=$4
+logs_only=$5
+
+if [ -n "$exit_file" ] && [ -r "$exit_file" ]; then
+  code=$(cat "$exit_file" 2>/dev/null || true)
+  case "$code" in
+    ''|*[!0-9]*) ;;
+    *) printf '__RGPU_EXIT__=%s\n' "$code" ;;
+  esac
+fi
+
+if [ "$logs_only" != 1 ]; then
+  echo '--- process ---'
+  ps -p "$pid" -o pid,etime,cmd || echo not-running
+  echo '--- GPU ---'
+  nvidia-smi --query-gpu=index,memory.free,utilization.gpu --format=csv,noheader,nounits 2>/dev/null || true
+fi
+
+echo '--- log tail ---'
+tail -n "$tail_count" "$log_file" 2>/dev/null || echo 'log missing'
+STATUS
+)"
+
+STATUS_ARGS="bash -s -- $(q "$EXIT_PATH") $(q "$LOG_PATH") $(q "$TAIL") $(q "$PID") $(q "$LOGS_ONLY")"
+REMOTE_OUTPUT="$(printf '%s\n' "$STATUS_SCRIPT" | rgpu_ssh \
+  -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  "$STATUS_ARGS")" || {
+  echo "ERROR: status query failed on $HOST" >&2
+  exit 1
+}
+EXIT_CODE="$(printf '%s\n' "$REMOTE_OUTPUT" | sed -n 's/^__RGPU_EXIT__=//p' | head -n 1)"
+if [[ "$EXIT_CODE" =~ ^[0-9]+$ ]] && (( EXIT_CODE <= 255 )); then
+  if [[ "$EXIT_CODE" == 0 ]]; then
+    echo "status: finished"
+  else
+    echo "status: failed"
+  fi
+  echo "exit_code: $EXIT_CODE"
 fi
 
 echo "job: $NAME"
@@ -295,15 +348,5 @@ echo "started: $STARTED"
 if [[ -n "$SCRIPT" ]]; then
   echo "script: $SCRIPT"
 fi
-
-if [[ "$LOGS_ONLY" -eq 0 ]]; then
-  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-    "ps -p $(q "$PID") -o pid,etime,cmd || echo not-running"
-  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-    "nvidia-smi --query-gpu=index,memory.free,utilization.gpu --format=csv,noheader,nounits 2>/dev/null || true"
-fi
-
-echo "--- log tail ---"
-"$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
-  "tail -n $TAIL $(q "$LOG_PATH") 2>/dev/null || echo 'log missing'"
+printf '%s\n' "$REMOTE_OUTPUT" | sed '/^__RGPU_EXIT__=[0-9][0-9]*$/d'
 

@@ -10,6 +10,9 @@ set -uo pipefail
 
 # Test hooks; defaults keep normal ssh/python behavior.
 SSH="${RGPU_SSH:-ssh}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/ssh_session.sh"
+rgpu_ssh_configure
 
 HOST=""
 MIN_FREE=0
@@ -76,7 +79,7 @@ fi
 check_host "$HOST"
 
 OUT="$(
-  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
+  rgpu_ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$HOST" \
     'command -v nvidia-smi >/dev/null 2>&1 && \
      nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits || true' \
     2>&1

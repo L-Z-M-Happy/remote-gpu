@@ -39,16 +39,16 @@ not assume a machine-learning stack or directories such as `runs/` or
 
 | Capability | Behavior |
 |---|---|
-| Code sync | Tar over SSH; previews changes and propagates local deletions only inside `source/`. |
+| Code sync | Linux client: incremental rsync over SSH. Windows client: tar stream over SSH. Deletions stay inside `source/`. |
 | Remote jobs | Starts long commands detached and records process and log details. |
 | GPU selection | Uses the user's chosen GPU, or inspects availability when the job needs one. |
 | Python choice | Honors the user's environment; asks before selecting or installing one. |
 | Dataset fallback | Tries the server first; if blocked, chains local download then upload in one background worker. |
 | Project layout | Reserves `source/`, `data/`, and `logs/`; leaves internal structure to the project. |
 
-Sync preserves regular-file paths, sends a full snapshot, and skips symlinks
-and empty directories. Paths excluded through `.rgpuignore` are also protected
-from remote deletion.
+Sync preserves regular-file paths and skips symlinks and empty directories.
+Linux rsync transfers changed files; Windows tar sends a full snapshot. Paths
+excluded through `.rgpuignore` are also protected from remote deletion.
 
 ## Install
 
@@ -57,10 +57,33 @@ Copy this skill folder into the skills directory used by your agent. Keep
 The repository's `README.md`, tests, and banner assets are for maintainers and
 the GitHub project page.
 
+## Windows and Linux clients
+
+The remote machine is Linux. The required sync entry point is Python, so run it
+from Windows PowerShell or a Linux shell; it does not require local Bash. A
+Linux client uses local `rsync` over SSH to send only changed files, plus one
+temporary OpenSSH control connection for marker checks, remote inventory,
+transfer, and cleanup. If remote `rsync` is missing, the helper installs its
+package with the remote Linux package manager when root or non-interactive
+sudo is available. A Windows client uses Python's standard-library tar writer
+and Windows OpenSSH, sending a gzip tar stream for remote GNU `tar` to extract;
+the helper installs that package if needed. Installation is limited to the
+selected transfer tool and does not upgrade the system or add unrelated tools.
+The optional Bash launcher and status helpers also reuse a temporary SSH
+connection on Linux clients. The status helper batches its exit-code, process,
+GPU, and log-tail reads into one remote command. Git Bash on Windows keeps the
+native OpenSSH path.
+
+The optional `examples/*.sh` helpers are Bash scripts. Run them directly on
+Linux, or from Git Bash on Windows. They use Bash and common Unix text tools on
+the client and issue Linux process/GPU commands over SSH; they are not native
+PowerShell scripts. WSL is also possible when its SSH configuration and project
+paths are set up for that environment.
+
 ## Quick start
 
-Set `SKILL_DIR` to the installed skill folder. Run from the local project root,
-or pass its path with `--project`.
+Set the skill-folder variable for the shell you are using. Run from the local
+project root, or pass its path with `--project`.
 
 Create `.rgpu/config.json` in the local project with the SSH alias and the
 remote root chosen by the user:
@@ -74,10 +97,14 @@ remote root chosen by the user:
 
 Preview first, inspect the deletion list, then sync after approval:
 
-```bash
-python "$SKILL_DIR/scripts/sync.py" --dry-run
-python "$SKILL_DIR/scripts/sync.py"
+```powershell
+$SkillDir = "<installed-skill-folder>"
+python "$SkillDir\scripts\sync.py" --dry-run
+python "$SkillDir\scripts\sync.py"
 ```
+
+On Linux, use native paths (typically `python3` and
+`$SKILL_DIR/scripts/sync.py`) with the same `--dry-run` then apply sequence.
 
 The target is `<remote_root>/<local-project-folder>/`. No separate project name
 is entered. The helper creates the three reserved directories and hidden
@@ -113,11 +140,19 @@ PID and log, and return control without watching it. See
 [`references/datasets.md`](references/datasets.md) for platform-specific
 patterns.
 
+For the local-transfer fallback, Linux uses rsync over SSH with progress and
+partial-file retention. Windows uses rsync when available or its native
+OpenSSH `scp` client. Pull requested results with the same platform split and
+never use deletion options for datasets or result downloads.
+
 ## Requirements
 
-- Local: Python 3.10+, OpenSSH, and `tar`; Bash is needed to use the optional
-  shell helpers (Git Bash or WSL on Windows).
-- Remote: Linux and `tar`; Bash is needed for detached shell jobs.
+- Local: Windows or Linux, Python 3.10+, and OpenSSH. Linux clients need local
+  `rsync`; Windows uses Python's standard library for the archive stream. Local
+  Bash is needed only for optional shell helpers (Git Bash or WSL on Windows).
+- Remote: Linux. The selected transfer tool (`rsync` for Linux clients, GNU
+  `tar` for Windows clients) is installed if missing when root or
+  non-interactive sudo is available. Bash is needed for detached shell jobs.
 - GPU workloads need the relevant driver/runtime. Conda is optional.
 - The required sync helper uses the Python standard library only.
 

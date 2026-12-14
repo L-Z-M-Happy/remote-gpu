@@ -73,9 +73,13 @@ overwrite or remove them without the user's approval. Do not invent a dataset
 URL, downloader, file name, PID, or status. If the source or command is missing
 from the project and the user has not supplied it, ask for that specific input.
 
-Use `rsync -avP` when available. Otherwise use `scp -r` over the already
-configured SSH connection, or a tar stream from a POSIX shell. Do not add
-`--delete` to a dataset transfer: remote-only files may be valuable.
+On a Linux client, prefer `rsync -avP` over SSH. It reports progress and keeps
+partial files available for retry. If remote rsync is missing, install its
+package with the remote package manager when root/sudo is available, then
+verify it. On Windows, use rsync if the worker environment already provides it;
+otherwise use Windows OpenSSH `scp` from the PowerShell worker. Use a tar stream
+only when the worker runs in a POSIX shell. Do not add `--delete` to a dataset
+transfer: remote-only files may be valuable.
 
 Run the entire worker detached on the local machine and capture its stdout and
 stderr in a task log. On POSIX:

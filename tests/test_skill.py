@@ -121,6 +121,13 @@ class RemoteTest(unittest.TestCase):
             sync.delete_remote("gpu2", "/data/work/proj", ["thing"], recursive=True)
         self.assertIn("rm -rf --", call.call_args.args[1])
 
+    def test_remote_text_reports_exit_code_without_output(self) -> None:
+        failure = fake_proc(b"", b"", code=255)
+        with mock.patch.object(sync, "ssh", return_value=failure):
+            with self.assertRaises(sync.SyncError) as raised:
+                sync.remote_text("gpu2", "true")
+        self.assertIn("255", str(raised.exception))
+
 
 class ConflictTest(unittest.TestCase):
     def test_file_to_directory(self) -> None:
